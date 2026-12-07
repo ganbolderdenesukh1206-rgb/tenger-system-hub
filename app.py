@@ -2,6 +2,7 @@
 
 Ажиллуулах:  py app.py   ->   http://127.0.0.1:5000
 """
+import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -27,11 +28,13 @@ BASE_DIR = Path(__file__).resolve().parent
 
 
 # ---------------------------------------------------------------------------
-# .env файлаас хаяг, түлхүүр унших
+# Нууц тохиргоо унших
+#   Компьютер дээр: .env файлаас.
+#   Сервер платформ дээр (.env байхгүй): платформд оруулсан орчны хувьсагчаас.
 # ---------------------------------------------------------------------------
 def load_env(path: Path) -> dict:
-    values = {}
-    if path.exists():
+    values = dict(os.environ)  # эхлээд орчны хувьсагч
+    if path.exists():          # .env байвал түүний утга давамгайлна
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
@@ -87,13 +90,34 @@ def supabase_patch(table: str, filters: dict, values: dict) -> list:
 # ---------------------------------------------------------------------------
 # Вэб апп
 # ---------------------------------------------------------------------------
+def setup_flask(flask_app: Flask, max_upload: int):
+    """Самбар, сайт хоёрт ижил тохиргоо."""
+    env = load_env(BASE_DIR / ".env")
+    # FLASK_SECRET_KEY өгөгдвөл сервер дахин асахад нэвтрэлт хадгалагдана.
+    # Өгөөгүй бол санамсаргүй түлхүүр (дахин асахад бүгд дахин нэвтэрнэ).
+    flask_app.secret_key = env.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+    on_server = bool(os.environ.get("PORT"))  # платформ PORT өгдөг = https сервер
+    flask_app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=on_server,      # сервер дээр күүкиг зөвхөн https-ээр
+        MAX_CONTENT_LENGTH=max_upload,
+    )
+    if on_server:
+        # Платформын прокси дамжуулсан хэрэглэгчийн жинхэнэ IP-г таних.
+        # Үүнгүй бол бүх хүн нэг IP мэт харагдаж, нэвтрэх хязгаар бүгдийг хаана.
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        flask_app.wsgi_app = ProxyFix(flask_app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+
+def run_server(flask_app: Flask, default_port: int):
+    """`py app.py` / `py website.py`-ээр шууд асаахад: бүх хаягаас, платформын PORT дээр."""
+    port = int(os.environ.get("PORT", default_port))
+    flask_app.run(host="0.0.0.0", port=port, debug=False)
+
+
 app = Flask(__name__)
-app.secret_key = secrets.token_hex(32)  # апп дахин асахад бүгд дахин нэвтэрнэ
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    MAX_CONTENT_LENGTH=5 * 1024 * 1024,  # оруулах файл 5 МБ-аас ихгүй
-)
+setup_flask(app, max_upload=5 * 1024 * 1024)  # оруулах файл 5 МБ-аас ихгүй
 
 # Хүн олдохгүй үед ч хугацаа ижил байлгах хуурамч хэш
 DUMMY_HASH = bcrypt.hashpw(b"dummy", bcrypt.gensalt())
@@ -1347,4 +1371,4 @@ for _code in ERRORS:
 if __name__ == "__main__":
     if not get_config()[2]:
         print("АНХААР: " + CONFIG_ERROR)
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    run_server(app, default_port=5000)

@@ -15,7 +15,7 @@ from flask import Flask, abort, flash, get_flashed_messages, redirect, render_te
 
 # Самбарын (app.py) Supabase-тэй холбогдох хэсгийг дахин ашиглана.
 # Хаяг, түлхүүрийг .env файлаас уншдаг. Хуудсанд хэзээ ч харагдахгүй.
-from app import BASE_DIR, ERROR_PAGE, ERRORS, get_config, load_env, supabase_get, supabase_write
+from app import BASE_DIR, ERROR_PAGE, ERRORS, get_config, load_env, run_server, setup_flask, supabase_get, supabase_write
 
 # ---------------------------------------------------------------------------
 # Холбоо барих мэдээлэл. Хоосон үлдээсэн мөр хуудсанд харагдахгүй.
@@ -36,8 +36,7 @@ SERVICES = [
 ]
 
 app = Flask(__name__)
-app.secret_key = secrets.token_hex(32)
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=64 * 1024)
+setup_flask(app, max_upload=64 * 1024)
 
 MAX_SENDS, WINDOW = 5, 600  # нэг хүн 10 минутад 5-аас олон хүсэлт илгээхгүй
 _sent: dict = {}
@@ -720,4 +719,4 @@ for _code in ERRORS:
 if __name__ == "__main__":
     if not get_config()[2]:
         print("АНХААР: .env файлд Supabase-ийн хаяг, түлхүүр алга. Аяллууд харагдахгүй.")
-    app.run(host="127.0.0.1", port=3000, debug=False)
+    run_server(app, default_port=3000)

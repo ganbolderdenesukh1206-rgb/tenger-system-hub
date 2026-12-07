@@ -1,4 +1,5 @@
-flask
-requests
-bcrypt
-openpyxl
+flask==3.1.3
+requests==2.34.2
+bcrypt==5.1.0
+openpyxl==3.1.5
+gunicorn==23.0.0
