@@ -1,0 +1,32 @@
+# --- Нууц мэдээлэл (хэзээ ч GitHub-д бүү оруул) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Компанийн дотоод баримт (брэнд бүк, контент төлөвлөгөө) ---
+*.pdf
+*.xlsx
+*.xls
+
+# --- Python-ий түр файлууд ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+
+# --- Лог, түр файлууд ---
+*.log
+*.tmp
+~$*
+
+# --- Үйлдлийн систем, засварлагчийн файлууд ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

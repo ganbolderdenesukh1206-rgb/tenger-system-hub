@@ -1,0 +1,1350 @@
+"""Tenger Travel — энгийн самбар.
+
+Ажиллуулах:  py app.py   ->   http://127.0.0.1:5000
+"""
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import bcrypt
+import requests
+import uuid
+
+from flask import (
+    Flask,
+    abort,
+    flash,
+    get_flashed_messages,
+    redirect,
+    render_template_string,
+    request,
+    session,
+    url_for,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+# ---------------------------------------------------------------------------
+# .env файлаас хаяг, түлхүүр унших
+# ---------------------------------------------------------------------------
+def load_env(path: Path) -> dict:
+    values = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def get_config():
+    """.env-ийг удаа бүр шинээр уншина: засвар хийхэд самбарыг дахин асаах шаардлагагүй."""
+    env = load_env(BASE_DIR / ".env")
+    url = env.get("SUPABASE_URL", "").rstrip("/")
+    key = env.get("SUPABASE_SECRET_KEY", "")
+    ok = url.startswith("https://") and bool(key) and not key.startswith("[")
+    return url, key, ok
+
+
+def supabase_get(table: str, params: dict) -> list:
+    url, key, _ = get_config()
+    headers = {"apikey": key}
+    if key.startswith("eyJ"):  # хуучин төрлийн service_role түлхүүр
+        headers["Authorization"] = f"Bearer {key}"
+    r = requests.get(
+        f"{url}/rest/v1/{table}", headers=headers, params=params, timeout=10
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def supabase_write(method: str, table: str, filters: dict, values=None, select="id") -> list:
+    """Мөр нэмэх (POST), засах (PATCH), устгах (DELETE). Өөрчлөгдсөн мөрүүдийг буцаана."""
+    url, key, _ = get_config()
+    headers = {"apikey": key, "Prefer": "return=representation"}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {key}"
+    r = requests.request(
+        method,
+        f"{url}/rest/v1/{table}",
+        headers=headers,
+        params={**filters, "select": select},
+        json=values,
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def supabase_patch(table: str, filters: dict, values: dict) -> list:
+    """Постын төлөв солих (Батлах / Татгалзах)."""
+    return supabase_write("PATCH", table, filters, values, select="id,title,status")
+
+
+# ---------------------------------------------------------------------------
+# Вэб апп
+# ---------------------------------------------------------------------------
+app = Flask(__name__)
+app.secret_key = secrets.token_hex(32)  # апп дахин асахад бүгд дахин нэвтэрнэ
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024,  # оруулах файл 5 МБ-аас ихгүй
+)
+
+# Хүн олдохгүй үед ч хугацаа ижил байлгах хуурамч хэш
+DUMMY_HASH = bcrypt.hashpw(b"dummy", bcrypt.gensalt())
+
+
+def check_login(email: str, password: str) -> bool:
+    rows = supabase_get(
+        "users", {"select": "email,password_hash", "email": f"eq.{email}", "limit": 1}
+    )
+    stored = rows[0]["password_hash"].encode() if rows else DUMMY_HASH
+    # bcrypt зөвхөн эхний 72 байтыг ашигладаг (Supabase-ийн crypt() ч мөн адил).
+    # Урт нууц үг алдаа үүсгэхгүйн тулд 72 байтаар таслана.
+    ok = bcrypt.checkpw(password.encode("utf-8")[:72], stored)
+    return ok and bool(rows)
+
+
+# Постын төлөвийг монголоор харуулах
+STATUS = {
+    "draft": ("Хүлээгдэж буй", "st-ready"),
+    "ready": ("Хүлээгдэж буй", "st-ready"),
+    "pending": ("Хүлээгдэж буй", "st-ready"),
+    "approved": ("Батлагдсан", "st-published"),
+    "rejected": ("Татгалзсан", "st-cancelled"),
+    "published": ("Нийтэлсэн", "st-sent"),
+}
+
+# Шийдвэр гараагүй (батлах/татгалзах боломжтой) төлөвүүд
+PENDING = ("draft", "ready", "pending")
+
+# Товч -> Supabase-д бичих шинэ төлөв, хэрэглэгчид харагдах мэдэгдэл
+ACTIONS = {
+    "approve": ("approved", "батлагдлаа"),
+    "reject": ("rejected", "татгалзагдлаа"),
+}
+
+
+BOOKING_STATUS = {
+    "pending": ("Хүлээгдэж буй", "st-ready"),
+    "confirmed": ("Баталгаажсан", "st-published"),
+    "cancelled": ("Цуцалсан", "st-cancelled"),
+}
+
+UB_TZ = timezone(timedelta(hours=8))  # Улаанбаатарын цаг
+
+
+def nice_date(value: str) -> str:
+    return value[:10].replace("-", ".") if value else ""
+
+
+def nice_time(value: str) -> str:
+    """'2026-12-10T02:00:00+00:00' -> '2026.12.10 10:00' (Улаанбаатарын цагаар)."""
+    try:
+        return datetime.fromisoformat(value).astimezone(UB_TZ).strftime("%Y.%m.%d %H:%M")
+    except (TypeError, ValueError):
+        return value or ""
+
+
+# Зүүн талын цэс: (хаяг, нэр)
+MENU = [
+    ("content", "Контент"),
+    ("facebook", "Facebook"),
+    ("chat", "Чат"),
+    ("bookings", "Захиалга"),
+    ("tours", "Аялал"),
+    ("staff", "Ажилтан"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Аялал, Ажилтан: нэмэх / засах / устгах / хайх
+#   type: text, textarea, int, date, email, tel
+#   show: жагсаалтад харуулах хэлбэр (money, days, date) эсвэл None
+# ---------------------------------------------------------------------------
+CRUD = {
+    "tours": {
+        "one": "аялал",            # "аялал нэмэх", "аяллыг устгах" гэх мэт
+        "one_acc": "аяллыг",
+        "label_field": "name",
+        "order": "start_date.asc.nullslast,name.asc",
+        "search": ["name", "destination", "description"],
+        "search_hint": "Нэр, чиглэл, тайлбараар хайх",
+        "fields": [
+            {"name": "name", "label": "Аяллын нэр", "type": "text", "required": True, "list": True},
+            {"name": "destination", "label": "Чиглэл", "type": "text", "required": True, "list": True},
+            {"name": "days", "label": "Хугацаа (хоног)", "type": "int", "required": True, "min": 1, "max": 365, "list": True, "show": "days"},
+            {"name": "price", "label": "Үнэ (₮)", "type": "int", "required": True, "min": 0, "max": 1_000_000_000, "list": True, "show": "money"},
+            {"name": "start_date", "label": "Эхлэх огноо", "type": "date", "list": True, "show": "date"},
+            {"name": "seats", "label": "Суудлын тоо", "type": "int", "min": 0, "max": 100_000, "list": True},
+            {"name": "description", "label": "Тайлбар", "type": "textarea"},
+        ],
+    },
+    "staff": {
+        "one": "ажилтан",
+        "one_acc": "ажилтныг",
+        "label_field": "full_name",
+        "order": "full_name.asc",
+        "search": ["full_name", "position", "phone", "email"],
+        "search_hint": "Нэр, албан тушаал, утас, и-мэйлээр хайх",
+        "fields": [
+            {"name": "full_name", "label": "Овог нэр", "type": "text", "required": True, "list": True},
+            {"name": "position", "label": "Албан тушаал", "type": "text", "required": True, "list": True},
+            {"name": "phone", "label": "Утас", "type": "tel", "required": True, "list": True},
+            {"name": "email", "label": "И-мэйл", "type": "email", "list": True},
+        ],
+    },
+}
+
+
+def show_value(field: dict, value):
+    """Жагсаалтад утгыг ойлгомжтой хэлбэрээр харуулна."""
+    if value is None or value == "":
+        return None
+    kind = field.get("show")
+    if kind == "money":
+        return f"{int(value):,}₮"
+    if kind == "days":
+        return f"{value} хоног"
+    if kind == "date":
+        return str(value)[:10].replace("-", ".")
+    return value
+
+
+def read_form(cfg: dict):
+    """Маягтын утгыг шалгаад (values, errors) буцаана."""
+    values, errors = {}, {}
+    for f in cfg["fields"]:
+        raw = request.form.get(f["name"], "").strip()
+        if not raw:
+            if f.get("required"):
+                errors[f["name"]] = "Энэ талбарыг бөглөнө үү."
+            values[f["name"]] = None
+            continue
+        if f["type"] == "int":
+            try:
+                num = int(raw.replace(" ", "").replace(",", ""))
+            except ValueError:
+                errors[f["name"]] = "Зөвхөн тоо оруулна уу."
+                values[f["name"]] = raw
+                continue
+            if "min" in f and num < f["min"]:
+                errors[f["name"]] = f"{f['min']}-ээс багагүй тоо оруулна уу."
+            elif "max" in f and num > f["max"]:
+                errors[f["name"]] = f"{f['max']:,}-аас ихгүй тоо оруулна уу."
+            values[f["name"]] = num
+        elif f["type"] == "date":
+            try:
+                datetime.strptime(raw, "%Y-%m-%d")
+                values[f["name"]] = raw
+            except ValueError:
+                errors[f["name"]] = "Огноог зөв оруулна уу."
+                values[f["name"]] = raw
+        elif f["type"] == "email" and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", raw):
+            errors[f["name"]] = "И-мэйл хаяг буруу байна."
+            values[f["name"]] = raw
+        else:
+            values[f["name"]] = raw[:2000]
+    return values, errors
+
+
+def search_filter(cfg: dict, q: str):
+    """Хайлтын үгийг Supabase-ийн шүүлтүүр болгоно (тусгай тэмдэгтүүдийг цэвэрлэнэ)."""
+    q = re.sub(r'[,()"\\*%:]', " ", q).strip()[:100]
+    if not q:
+        return None
+    return "(" + ",".join(f'{col}.ilike."*{q}*"' for col in cfg["search"]) + ")"
+
+
+# ---------------------------------------------------------------------------
+# Дизайн — Tenger Travel брэнд бүк v1
+#   Өнгө: Neutral #F5FAFF (60%) · Primary #0840AE (30%)
+#         Secondary #3AB4EE (7%) · Accent #F99B31 (3%)
+#   Фонт: Montserrat (гарчиг) · Inter (үндсэн бичвэр)
+#   Лого: зөвхөн өгөгдсөн SVG, цайвар дэвсгэр дээр, өөрчлөхгүй
+# ---------------------------------------------------------------------------
+PAGE = """<!doctype html>
+<html lang="mn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ 'Нэвтрэх' if page == 'login' else title }} · Самбар</title>
+<link rel="icon" href="{{ url_for('static', filename='tenger-travel-icon-color.svg') }}">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@600;700&family=Inter:wght@400;500&display=swap&subset=cyrillic,cyrillic-ext" rel="stylesheet">
+<style>
+  :root{
+    --neutral:#F5FAFF; --primary:#0840AE; --secondary:#3AB4EE; --accent:#F99B31;
+    --white:#FFFFFF; --line:#D3E2F5; --muted:#4A5D82;
+    --heading:'Montserrat',system-ui,sans-serif; --body:'Inter',system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--neutral);color:var(--primary);font-family:var(--body);font-size:15px;line-height:1.55}
+  h1,h2,.btn,.brand-line{font-family:var(--heading)}
+  a{color:var(--primary)}
+  :focus-visible{outline:3px solid var(--secondary);outline-offset:2px}
+
+  /* ---------- Нэвтрэх ---------- */
+  .login{min-height:100vh;display:grid;grid-template-columns:1fr 1fr}
+  .promo{background:var(--primary);color:var(--white);padding:64px;display:flex;flex-direction:column;justify-content:space-between}
+  .promo .eyebrow{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--secondary);margin:0 0 16px}
+  .promo h2{font-size:clamp(30px,3.4vw,46px);line-height:1.15;margin:0;font-weight:700;max-width:12ch}
+  .traits{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .traits div{border-top:8px solid var(--white);padding-top:12px;font-family:var(--heading);font-weight:700;font-size:18px}
+  .traits div:nth-child(1){border-color:var(--secondary)}
+  .traits div:nth-child(2){border-color:var(--accent)}
+  .side{display:flex;align-items:center;justify-content:center;padding:48px 24px}
+  .card{width:100%;max-width:400px;background:var(--white);border:1px solid var(--line);border-radius:16px;padding:40px}
+  .card .logo{display:block;height:64px;width:auto;margin:0 0 32px}
+  .card h1{font-size:26px;font-weight:700;margin:0 0 6px}
+  .card .lead{color:var(--muted);margin:0 0 24px}
+  label{display:block;font-weight:500;font-size:14px;margin:16px 0 6px}
+  input{width:100%;padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;font:inherit;color:var(--primary);background:var(--white)}
+  input:focus{border-color:var(--secondary);outline:none;box-shadow:0 0 0 3px rgba(58,180,238,.25)}
+  .btn{display:block;width:100%;margin-top:28px;padding:13px;border:0;border-radius:10px;background:var(--primary);color:var(--white);font-size:16px;font-weight:600;cursor:pointer}
+  .btn:hover{background:#06358F}
+  .err{background:#FFF4E6;border-left:4px solid var(--accent);color:#7A3E00;padding:10px 14px;border-radius:8px;font-size:14px;margin-bottom:8px}
+
+  /* ---------- Самбар: зүүн цэс ---------- */
+  .app{display:grid;grid-template-columns:248px 1fr;min-height:100vh}
+  .sidebar{background:var(--white);border-right:1px solid var(--line);padding:24px 16px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+  .sidebar .logo{height:48px;width:auto;display:block;margin:0 8px 36px}
+  .nav{display:flex;flex-direction:column;gap:4px}
+  .nav a{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:10px;text-decoration:none;font-family:var(--heading);font-weight:600;font-size:15px;color:var(--muted)}
+  .nav a svg{width:20px;height:20px;flex:none}
+  .nav a:hover{background:var(--neutral);color:var(--primary)}
+  .nav a.active{background:var(--primary);color:var(--white)}
+  .nav a .soon-dot{margin-left:auto;font-family:var(--body);font-weight:500;font-size:11px;padding:1px 8px;border-radius:999px;background:#E4F4FD;color:var(--primary)}
+  .nav a.active .soon-dot{background:var(--secondary);color:var(--white)}
+  .me{margin-top:auto;padding:16px 8px 0;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+  .me span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .me form{margin:0}
+  .out{display:inline-block;margin-top:10px;background:var(--white);color:var(--primary);cursor:pointer;font-family:var(--heading);font-weight:600;text-decoration:none;border:1.5px solid var(--primary);border-radius:999px;padding:6px 16px;font-size:14px}
+  .out:hover{background:var(--primary);color:var(--white)}
+  main{width:100%;max-width:1040px;padding:40px 40px 64px}
+
+  /* ---------- Захиалгын хүснэгт ---------- */
+  .table-wrap{background:var(--white);border:1px solid var(--line);border-radius:14px;overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th{font-family:var(--heading);font-weight:600;font-size:13px;text-align:left;background:var(--neutral);color:var(--primary);padding:12px 16px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:14px 16px;border-bottom:1px solid var(--line);color:#1A2B4F;vertical-align:top}
+  tr:last-child td{border-bottom:0}
+  td.nowrap{white-space:nowrap}
+  td .sub{display:block;color:var(--muted);font-size:13px}
+  .dash{color:#9AAACB}
+  .st-cancelled{background:#EEF2F8;color:var(--muted)}
+  .st-sent{background:var(--secondary);color:#062A5E}
+
+  /* ---------- Батлах / Татгалзах ---------- */
+  .post-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:8px 16px}
+  .actions{display:flex;gap:8px;flex:none}
+  .actions form{margin:0}
+  .act{font-family:var(--heading);font-weight:600;font-size:14px;padding:8px 16px;border-radius:999px;cursor:pointer;border:1.5px solid var(--primary)}
+  .act-ok{background:var(--primary);color:var(--white)}
+  .act-ok:hover{background:#06358F}
+  .act-no{background:var(--white);color:var(--primary)}
+  .act-no:hover{background:#EEF2F8}
+  .note{background:#E9F6FD;border-left:4px solid var(--secondary);color:var(--primary);padding:10px 14px;border-radius:8px;font-size:14px;margin-bottom:16px}
+  .post.decided{border-left-color:var(--line)}
+
+  /* ---------- Төлөвлөгөө оруулах ---------- */
+  .title-right{display:flex;align-items:center;gap:16px}
+  .upload{margin:0}
+  .upload input[type=file]{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+  .upload label{cursor:pointer;display:inline-block}
+  .upload input[type=file]:focus-visible + label{outline:3px solid var(--secondary);outline-offset:2px}
+  .cid{margin-left:auto;font-size:12px;color:#7D8DB0;font-variant-numeric:tabular-nums}
+  .visual{margin-top:12px;padding:8px 14px;background:var(--neutral);border-radius:10px;font-size:14px;color:#1A2B4F}
+  .visual summary{cursor:pointer;font-family:var(--heading);font-weight:600;font-size:13px;color:var(--primary)}
+  .visual div{white-space:pre-wrap;margin-top:6px}
+  .import-sum{background:var(--white);border:1px solid var(--line);border-radius:14px;padding:20px 24px;margin-bottom:16px}
+  .import-sum .file{margin:0 0 10px}
+  .import-sum ul{margin:0;padding-left:20px}
+  .import-sum li{margin:4px 0}
+  .import-sum li.ok{color:var(--primary)}
+  .import-sum li.skip{color:var(--muted)}
+  .import-sum li.bad{color:#B42318}
+  .import-sum details{margin-top:10px;font-size:14px}
+  .import-sum summary{cursor:pointer;color:var(--primary);font-weight:500}
+  .probs{color:#B42318}
+  .ids{color:var(--muted);margin:6px 0 0}
+  .confirm.ask{border-top-color:var(--primary);max-width:none;margin-bottom:16px}
+  .confirm.ask h2{font-size:22px;margin:0 0 8px}
+  .empty p{margin:16px 0 0}
+
+  /* ---------- Аялал, Ажилтан ---------- */
+  .btn-sm{font-family:var(--heading);font-weight:600;font-size:14px;text-decoration:none;background:var(--primary);color:var(--white);padding:10px 18px;border-radius:999px;white-space:nowrap}
+  .btn-sm:hover{background:#06358F}
+  .search{display:flex;gap:8px;align-items:center;margin-bottom:16px}
+  .search input{flex:1;max-width:440px}
+  .clear{font-size:14px}
+  .found{margin:0 0 10px;font-size:14px}
+  th.right,td.right{text-align:right}
+  .link{font-family:var(--heading);font-weight:600;font-size:13px;text-decoration:none;padding:4px 8px;border-radius:6px}
+  .link:hover{background:var(--neutral)}
+  .link-del{color:#B42318}
+  .link-del:hover{background:#FDECEA}
+  a.act{display:inline-block;text-decoration:none}
+  .act-danger{background:#B42318;border-color:#B42318;color:var(--white)}
+  .act-danger:hover{background:#8F1C13}
+  .crumb{margin:0 0 8px;font-size:14px}
+  .crumb a{text-decoration:none}
+  .form-card{background:var(--white);border:1px solid var(--line);border-radius:14px;padding:8px 28px 28px;display:grid;grid-template-columns:1fr 1fr;gap:0 20px;max-width:760px}
+  .field.wide{grid-column:1/-1}
+  .field-err{display:block;color:#B42318;font-size:13px;margin-top:4px}
+  input[aria-invalid="true"]{border-color:#B42318}
+  textarea{width:100%;padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;font:inherit;color:var(--primary);resize:vertical}
+  textarea:focus{border-color:var(--secondary);outline:none;box-shadow:0 0 0 3px rgba(58,180,238,.25)}
+  .req{color:#B42318}
+  .form-actions{grid-column:1/-1;display:flex;gap:10px;align-items:center;margin-top:24px}
+  .form-actions form{margin:0}
+  .confirm{background:var(--white);border:1px solid var(--line);border-top:6px solid #B42318;border-radius:14px;padding:28px;max-width:560px}
+  .confirm h1{font-size:24px;margin:0 0 10px}
+  .confirm p{margin:0;color:#1A2B4F}
+  @media (max-width:820px){ .form-card{grid-template-columns:1fr;padding:8px 18px 20px} .search{flex-wrap:wrap} }
+
+  /* ---------- Удахгүй ---------- */
+  .soon{background:var(--white);border:1px solid var(--line);border-radius:16px;padding:64px 32px;text-align:center}
+  .soon .badge{display:inline-block;font-family:var(--heading);font-weight:700;font-size:13px;letter-spacing:.08em;text-transform:uppercase;background:var(--accent);color:#3A1F00;padding:6px 14px;border-radius:999px;margin-bottom:18px}
+  .soon h2{font-size:28px;margin:0 0 10px}
+  .soon p{color:var(--muted);margin:0 auto;max-width:42ch}
+  .title{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:24px}
+  .title h1{font-size:30px;font-weight:700;margin:0}
+  .count{color:var(--muted)}
+  .post{background:var(--white);border:1px solid var(--line);border-left:6px solid var(--primary);border-radius:14px;padding:20px 24px;margin-bottom:14px}
+  .post h2{font-size:18px;font-weight:700;margin:0 0 8px}
+  .meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:13px;color:var(--muted);margin-bottom:10px}
+  .tag{font-weight:500;padding:2px 10px;border-radius:999px;font-size:12px}
+  .st-draft{background:#E4F4FD;color:var(--primary)}
+  .st-ready{background:var(--accent);color:#3A1F00}
+  .st-published{background:var(--primary);color:var(--white)}
+  .post p{margin:0;color:#1A2B4F;white-space:pre-wrap}
+  .empty{background:var(--white);border:1px dashed var(--line);border-radius:14px;padding:32px;text-align:center;color:var(--muted)}
+
+  @media (max-width:820px){
+    .login{grid-template-columns:1fr}
+    .promo{padding:36px 24px;gap:28px}
+    .traits div{font-size:15px}
+    .app{grid-template-columns:1fr}
+    .sidebar{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);padding:16px}
+    .sidebar .logo{height:40px;margin:0 0 16px}
+    .nav{flex-direction:row;overflow-x:auto}
+    .nav a{white-space:nowrap}
+    .me{margin-top:12px;padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .out{margin-top:0}
+    main{padding:28px 16px 48px}
+  }
+</style></head><body>
+{% if page == 'login' %}
+  <div class="login">
+    <section class="promo">
+      <div>
+        <p class="eyebrow">Ажлын самбар</p>
+        <h2>Аялал чинь эндээс эхэлнэ.</h2>
+      </div>
+      <div class="traits"><div>Найдвартай</div><div>Нөхөрсөг</div><div>Хялбар</div></div>
+    </section>
+    <section class="side">
+      <div class="card">
+        <img class="logo" src="{{ url_for('static', filename='tenger-travel-full-color.svg') }}" alt="Тэнгэр Травел">
+        <h1>Тавтай морил!</h1>
+        <p class="lead">Самбарт орохын тулд и-мэйл, нууц үгээ оруулаарай.</p>
+        {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+        <form method="post">
+          <label for="email">И-мэйл</label>
+          <input id="email" name="email" type="email" required autofocus autocomplete="username" value="{{ email or '' }}">
+          <label for="password">Нууц үг</label>
+          <input id="password" name="password" type="password" required autocomplete="current-password">
+          <button class="btn" type="submit">Нэвтрэх</button>
+        </form>
+      </div>
+    </section>
+  </div>
+{% else %}
+<div class="app">
+  <aside class="sidebar">
+    <img class="logo" src="{{ url_for('static', filename='tenger-travel-full-color.svg') }}" alt="Тэнгэр Травел">
+    <nav class="nav" aria-label="Үндсэн цэс">
+      {% for key, name in menu %}
+        <a href="{{ url_for(key) }}" class="{{ 'active' if page == key }}" {% if page == key %}aria-current="page"{% endif %}>
+          {{ icons[key]|safe }}<span>{{ name }}</span>
+          {% if key in ('facebook', 'chat') %}<span class="soon-dot">Удахгүй</span>{% endif %}
+        </a>
+      {% endfor %}
+    </nav>
+    <div class="me"><span>{{ user }}</span>
+      <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ session.get('csrf', '') }}"><button class="out" type="submit">Гарах</button></form>
+    </div>
+  </aside>
+  <main>
+  {% if page == 'content' and mode == 'import' %}
+    <p class="crumb"><a href="{{ url_for('content') }}">← Контент</a></p>
+    <div class="title"><h1>Төлөвлөгөө оруулах</h1></div>
+    <div class="import-sum">
+      <p class="file">📄 <strong>{{ plan.filename }}</strong> · нийт {{ plan.total }} мөр</p>
+      <ul>
+        <li class="ok"><strong>{{ plan.new|length }}</strong> шинэ пост нэмэгдэнэ</li>
+        {% if plan.existing %}<li class="skip"><strong>{{ plan.existing|length }}</strong> пост аль хэдийн байгаа тул алгасна (ижил дугаартай)</li>{% endif %}
+        {% if plan.problems %}<li class="bad"><strong>{{ plan.problems|length }}</strong> мөр алдаатай тул орохгүй</li>{% endif %}
+      </ul>
+      {% if plan.problems %}
+        <details><summary>Алдаатай мөрүүдийг харах</summary>
+          <ul class="probs">{% for p in plan.problems %}<li>{{ p }}</li>{% endfor %}</ul>
+        </details>
+      {% endif %}
+      {% if plan.existing %}
+        <details><summary>Алгасах дугааруудыг харах</summary>
+          <p class="ids">{{ plan.existing|join(', ') }}</p>
+        </details>
+      {% endif %}
+    </div>
+    {% if plan.new %}
+      <div class="confirm ask">
+        <h2>{{ plan.new|length }} постыг Контент цэсэнд нэмэх үү?</h2>
+        <p>Бүгд <strong>«Хүлээгдэж буй»</strong> төлөвтэй орно. Дараа нь нэг бүрчлэн батлах эсвэл татгалзах боломжтой.</p>
+        <div class="form-actions">
+          <form method="post" action="{{ url_for('import_confirm') }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="token" value="{{ token }}">
+            <button class="act act-ok" type="submit">Тийм, {{ plan.new|length }} пост оруулах</button>
+          </form>
+          <a class="act act-no" href="{{ url_for('content') }}">Болих</a>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Дугаар</th><th>Огноо</th><th>Платформ</th><th>Хэлбэр</th><th>Сэдэв</th></tr></thead>
+          <tbody>
+          {% for r in plan.new %}
+            <tr>
+              <td class="nowrap">{{ r.content_id }}</td>
+              <td class="nowrap">{{ nice_date(r.publish_date) if r.publish_date else '—' }}</td>
+              <td>{{ r.platform or '—' }}</td>
+              <td>{{ r.format or '—' }}</td>
+              <td><strong>{{ r.title }}</strong></td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty">Шинээр нэмэх пост алга байна. Энэ файлын постууд бүгд аль хэдийн Контент цэсэнд байна.
+        <p><a class="act act-no" href="{{ url_for('content') }}">Контент руу буцах</a></p></div>
+    {% endif %}
+
+  {% elif page == 'content' %}
+    <div class="title">
+      <h1>Ноорог постууд</h1>
+      <div class="title-right">
+        {% if drafts %}<span class="count">Нийт {{ drafts|length }}</span>{% endif %}
+        <form method="post" action="{{ url_for('import_preview') }}" enctype="multipart/form-data" class="upload">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input id="plan-file" type="file" name="plan" accept=".xlsx" required onchange="this.form.submit()">
+          <label for="plan-file" class="btn-sm">⬆ Төлөвлөгөө оруулах</label>
+          <noscript><button class="act act-ok" type="submit">Шалгах</button></noscript>
+        </form>
+      </div>
+    </div>
+    {% if not plan_ready %}
+      <div class="err" role="status">«Төлөвлөгөө оруулах» ажиллахын тулд Supabase дээр <strong>supabase_3_content_plan.sql</strong> файлыг нэг удаа ажиллуулна уу.</div>
+    {% endif %}
+    {% for kind, msg in messages %}
+      <div class="{{ 'err' if kind == 'error' else 'note' }}" role="status">{{ msg }}</div>
+    {% endfor %}
+    {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+    {% for d in drafts %}
+      {% set st = status.get(d.status, (d.status, 'st-draft')) %}
+      <article class="post {{ '' if d.status in pending else 'decided' }}">
+        <div class="post-head">
+          <h2>{{ d.title }}</h2>
+          {% if d.status in pending %}
+          <div class="actions">
+            <form method="post" action="{{ url_for('decide', draft_id=d.id, action='approve') }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="act act-ok" type="submit">Батлах</button>
+            </form>
+            <form method="post" action="{{ url_for('decide', draft_id=d.id, action='reject') }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="act act-no" type="submit">Татгалзах</button>
+            </form>
+          </div>
+          {% endif %}
+        </div>
+        <div class="meta">
+          <span class="tag {{ st[1] }}">{{ st[0] }}</span>
+          {% if d.platform %}<span>{{ d.platform }}</span>{% endif %}
+          {% if d.format %}<span>· {{ d.format }}</span>{% endif %}
+          {% if d.publish_date %}<span>· Нийтлэх: <strong>{{ nice_date(d.publish_date) }}</strong></span>
+          {% else %}<span>· {{ nice_date(d.created_at) }}</span>{% endif %}
+          {% if d.content_id %}<span class="cid">{{ d.content_id }}</span>{% endif %}
+        </div>
+        {% if d.body %}<p>{{ d.body }}</p>{% endif %}
+        {% if d.visual_concept %}<details class="visual"><summary>Зургийн санаа</summary><div>{{ d.visual_concept }}</div></details>{% endif %}
+      </article>
+    {% else %}
+      {% if not error %}<div class="empty">Одоогоор ноорог пост алга байна.</div>{% endif %}
+    {% endfor %}
+
+  {% elif page == 'bookings' %}
+    <div class="title">
+      <h1>Захиалгууд</h1>
+      {% if bookings %}<span class="count">Нийт {{ bookings|length }}</span>{% endif %}
+    </div>
+    {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+    {% if bookings %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>Захиалагч</th><th>Холбоо барих</th><th>Үйлчилгээ</th><th>Цаг</th><th>Төлөв</th><th>Тэмдэглэл</th>
+          </tr></thead>
+          <tbody>
+          {% for b in bookings %}
+            {% set st = booking_status.get(b.status, (b.status, 'st-draft')) %}
+            <tr>
+              <td><strong>{{ b.customer_name }}</strong></td>
+              <td class="nowrap">{{ b.phone }}{% if b.email %}<span class="sub">{{ b.email }}</span>{% endif %}</td>
+              <td>{{ b.service }}</td>
+              <td class="nowrap">{{ nice_time(b.booking_time) }}</td>
+              <td><span class="tag {{ st[1] }}">{{ st[0] }}</span></td>
+              <td>{% if b.note %}{{ b.note }}{% else %}<span class="dash">—</span>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% elif not error %}
+      <div class="empty">Одоогоор захиалга алга байна.</div>
+    {% endif %}
+
+  {% elif mode == 'list' %}
+    <div class="title">
+      <h1>{{ title }}</h1>
+      <a class="btn-sm" href="{{ url_for('crud_new', table=page) }}">+ Шинэ {{ cfg.one }} нэмэх</a>
+    </div>
+    {% for kind, msg in messages %}
+      <div class="{{ 'err' if kind == 'error' else 'note' }}" role="status">{{ msg }}</div>
+    {% endfor %}
+    <form class="search" method="get" action="{{ url_for(page) }}" role="search">
+      <input type="search" name="q" value="{{ q }}" placeholder="{{ cfg.search_hint }}" aria-label="{{ cfg.search_hint }}">
+      <button class="act act-ok" type="submit">Хайх</button>
+      {% if q %}<a class="clear" href="{{ url_for(page) }}">Цэвэрлэх</a>{% endif %}
+    </form>
+    {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+    {% if rows %}
+      <p class="count found">{% if q %}«{{ q }}» гэж хайхад {{ rows|length }} илэрц олдлоо{% else %}Нийт {{ rows|length }}{% endif %}</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            {% for f in cfg.fields if f.list %}<th>{{ f.label }}</th>{% endfor %}
+            <th class="right">Үйлдэл</th>
+          </tr></thead>
+          <tbody>
+          {% for r in rows %}
+            <tr>
+              {% for f in cfg.fields if f.list %}
+                {% set v = show_value(f, r[f.name]) %}
+                <td class="{{ 'nowrap' if f.show else '' }}">
+                  {% if v is none %}<span class="dash">—</span>
+                  {% elif loop.first %}<strong>{{ v }}</strong>
+                  {% else %}{{ v }}{% endif %}
+                </td>
+              {% endfor %}
+              <td class="right nowrap">
+                <a class="link" href="{{ url_for('crud_edit', table=page, row_id=r.id) }}">Засах</a>
+                <a class="link link-del" href="{{ url_for('crud_delete', table=page, row_id=r.id) }}">Устгах</a>
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% elif not error %}
+      <div class="empty">
+        {% if q %}«{{ q }}» гэж хайхад юу ч олдсонгүй. Өөр үгээр хайгаад үзээрэй.
+        {% else %}Одоогоор {{ cfg.one }} алга байна. «Шинэ {{ cfg.one }} нэмэх» товч дээр дарж эхлээрэй.{% endif %}
+      </div>
+    {% endif %}
+
+  {% elif mode == 'form' %}
+    <p class="crumb"><a href="{{ url_for(page) }}">← {{ title }}</a></p>
+    <div class="title"><h1>{{ 'Шинэ ' ~ cfg.one ~ ' нэмэх' if not row_id else cfg.one_acc|capitalize ~ ' засах' }}</h1></div>
+    {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+    <form class="form-card" method="post" novalidate>
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% for f in cfg.fields %}
+        {% set v = values.get(f.name) %}
+        <div class="field {{ 'wide' if f.type == 'textarea' else '' }}">
+          <label for="f-{{ f.name }}">{{ f.label }}{% if f.required %} <span class="req" aria-hidden="true">*</span>{% endif %}</label>
+          {% if f.type == 'textarea' %}
+            <textarea id="f-{{ f.name }}" name="{{ f.name }}" rows="4">{{ v if v is not none else '' }}</textarea>
+          {% else %}
+            <input id="f-{{ f.name }}" name="{{ f.name }}"
+              type="{{ {'int': 'number', 'date': 'date', 'email': 'email', 'tel': 'tel'}.get(f.type, 'text') }}"
+              {% if f.min is defined %}min="{{ f.min }}"{% endif %}
+              {% if f.max is defined %}max="{{ f.max }}"{% endif %}
+              {% if f.required %}required{% endif %}
+              value="{{ v if v is not none else '' }}"
+              {% if errors.get(f.name) %}aria-invalid="true"{% endif %}>
+          {% endif %}
+          {% if errors.get(f.name) %}<span class="field-err">{{ errors[f.name] }}</span>{% endif %}
+        </div>
+      {% endfor %}
+      <div class="form-actions">
+        <button class="act act-ok" type="submit">Хадгалах</button>
+        <a class="act act-no" href="{{ url_for(page) }}">Болих</a>
+      </div>
+    </form>
+
+  {% elif mode == 'confirm' %}
+    <p class="crumb"><a href="{{ url_for(page) }}">← {{ title }}</a></p>
+    <div class="confirm">
+      <h1>{{ cfg.one_acc|capitalize }} устгах уу?</h1>
+      <p>Та <strong>«{{ label }}»</strong> {{ cfg.one_acc }} устгах гэж байна. Устгасны дараа буцааж сэргээх боломжгүй.</p>
+      <div class="form-actions">
+        <form method="post">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="act act-danger" type="submit">Тийм, устгах</button>
+        </form>
+        <a class="act act-no" href="{{ url_for(page) }}" autofocus>Үгүй, болих</a>
+      </div>
+    </div>
+
+  {% else %}
+    <div class="title"><h1>{{ title }}</h1></div>
+    <div class="soon">
+      <span class="badge">Удахгүй</span>
+      <h2>{{ title }} удахгүй нэмэгдэнэ</h2>
+      <p>Энэ хэсгийг одоо бэлдэж байна. Түр хүлээгээрэй, удахгүй ашиглах боломжтой болно.</p>
+    </div>
+  {% endif %}
+  </main>
+</div>
+{% endif %}
+</body></html>"""
+
+CONFIG_ERROR = "Самбарын тохиргоо дутуу байна: .env файлд Supabase-ийн хаяг, түлхүүрээ бичээрэй."
+
+
+EMAIL_RE = re.compile(r"[^@\s'\"(),;<>]+@[^@\s'\"(),;<>]+\.[^@\s'\"(),;<>]+")
+WRONG_LOGIN = "И-мэйл эсвэл нууц үг таарсангүй. Дахин оролдоод үзээрэй."
+
+# Нууц үг таах оролдлогоос хамгаалах: 10 минутад 5 удаа буруу бол түр хаана
+MAX_FAILS, LOCK_SECONDS = 5, 600
+_failed: dict = {}  # IP хаяг -> буруу оролдлогын цагууд
+
+
+def too_many_fails(ip: str) -> bool:
+    now = datetime.now().timestamp()
+    _failed[ip] = [t for t in _failed.get(ip, []) if now - t < LOCK_SECONDS]
+    return len(_failed[ip]) >= MAX_FAILS
+
+
+@app.route("/", methods=["GET", "POST"])
+def login():
+    if session.get("user"):
+        return redirect(url_for("dashboard"))
+    error, email = None, ""
+    if request.method == "POST":
+        ip = request.remote_addr or "?"
+        email = request.form.get("email", "").strip().lower()[:200]
+        password = request.form.get("password", "")
+        if too_many_fails(ip):
+            error = "Олон удаа буруу оролдлоо. 10 минут хүлээгээд дахин оролдоорой."
+        elif not get_config()[2]:
+            error = CONFIG_ERROR
+        elif not EMAIL_RE.fullmatch(email):
+            _failed[ip].append(datetime.now().timestamp())
+            error = WRONG_LOGIN
+        else:
+            try:
+                if check_login(email, password):
+                    _failed.pop(ip, None)
+                    session.clear()
+                    session["user"] = email
+                    session["csrf"] = secrets.token_hex(16)
+                    return redirect(url_for("dashboard"))
+                _failed[ip].append(datetime.now().timestamp())
+                error = WRONG_LOGIN
+            except requests.RequestException:
+                error = "Мэдээллийн сантай холбогдож чадсангүй. Түр хүлээгээд дахин оролдоорой."
+    return render_template_string(PAGE, page="login", error=error, email=email)
+
+
+ICONS = {
+    "content": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>',
+    "facebook": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"/></svg>',
+    "chat": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>',
+    "bookings": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>',
+    "tours": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>',
+    "staff": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18.5 20a6.5 6.5 0 0 0-3-5.5"/></svg>',
+}
+
+
+def render_panel(page: str, **extra):
+    """Нэвтэрсэн хүнд зориулсан хуудсыг зүүн цэстэй нь хамт зурна."""
+    return render_template_string(
+        PAGE,
+        page=page,
+        title=dict(MENU)[page],
+        user=session["user"],
+        menu=MENU,
+        icons=ICONS,
+        **extra,
+    )
+
+
+def logged_in() -> bool:
+    return bool(session.get("user"))
+
+
+@app.route("/dashboard")
+def dashboard():
+    return redirect(url_for("content"))
+
+
+@app.route("/content")
+def content():
+    if not logged_in():
+        return redirect(url_for("login"))
+    drafts, error, plan_ready = [], None, True
+    try:
+        drafts = supabase_get(
+            "content_drafts",
+            {
+                "select": "id,title,body,platform,status,created_at,content_id,publish_date,format,visual_concept",
+                "order": "publish_date.asc.nullslast,created_at.desc",
+            },
+        )
+    except requests.HTTPError:
+        # Шинэ баганууд Supabase-д хараахан нэмэгдээгүй бол хуучин байдлаар харуулна
+        plan_ready = False
+        try:
+            drafts = supabase_get(
+                "content_drafts",
+                {"select": "id,title,body,platform,status,created_at", "order": "created_at.desc"},
+            )
+        except requests.RequestException:
+            error = "Постуудыг ачаалж чадсангүй. Хуудсаа шинэчлээд дахин оролдоорой."
+    except requests.RequestException:
+        error = "Постуудыг ачаалж чадсангүй. Хуудсаа шинэчлээд дахин оролдоорой."
+    return render_panel(
+        "content",
+        drafts=drafts,
+        error=error,
+        plan_ready=plan_ready,
+        status=STATUS,
+        pending=PENDING,
+        nice_date=nice_date,
+        csrf=session.get("csrf", ""),
+        messages=get_flashed_messages(with_categories=True),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Төлөвлөгөө оруулах (Excel -> Контент)
+# ---------------------------------------------------------------------------
+PLAN_COLUMNS = {  # бидний нэр: Excel-д байж болох баганын нэрс
+    "content_id": ["content_id", "дугаар", "id", "№"],
+    "publish_date": ["publish_date", "огноо", "date"],
+    "platform": ["platform", "платформ"],
+    "format": ["format", "хэлбэр"],
+    "title": ["topic", "сэдэв"],
+    "body": ["objective_key_message", "key_message", "гол санаа"],
+    "visual_concept": ["visual_concept", "зургийн санаа"],
+}
+PLAN_REQUIRED = ("content_id", "title")
+MAX_PLAN_ROWS = 1000
+IMPORTS: dict = {}  # түр хадгалах: token -> {"user", "time", "plan"}
+
+
+def cell_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()[:2000]
+
+
+def cell_date(value):
+    """Excel-ийн огноог 'YYYY-MM-DD' болгоно. Хоосон бол None, буруу бол ValueError."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if hasattr(value, "isoformat") and not isinstance(value, str):
+        return value.isoformat()[:10]
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d", "%Y.%m.%d", "%Y/%m/%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            pass
+    raise ValueError(text)
+
+
+def parse_plan(file_storage):
+    """Excel-ийг уншаад (мөрүүд, алдаанууд, нийт мөр) буцаана."""
+    import openpyxl  # зөвхөн хэрэгтэй үед ачаална
+
+    try:
+        wb = openpyxl.load_workbook(file_storage, read_only=True, data_only=True)
+    except Exception:
+        raise ValueError("Энэ файлыг уншиж чадсангүй. Excel (.xlsx) файл эсэхийг шалгана уу.")
+    ws = wb.worksheets[0]
+    rows_iter = ws.iter_rows(values_only=True)
+
+    header = None
+    for row in rows_iter:  # эхний хоосон биш мөр = баганын нэрс
+        if any(v not in (None, "") for v in row):
+            header = [cell_text(v).lower() for v in row]
+            break
+    if header is None:
+        raise ValueError("Файл хоосон байна.")
+
+    col = {}
+    for ours, names in PLAN_COLUMNS.items():
+        for i, h in enumerate(header):
+            if h in names:
+                col[ours] = i
+                break
+    missing = [PLAN_COLUMNS[k][0] for k in PLAN_REQUIRED if k not in col]
+    if missing:
+        raise ValueError(
+            "Excel-д дараах багана олдсонгүй: " + ", ".join(missing)
+            + ". Эхний мөрөнд баганын нэрс (content_id, publish_date, platform, format, topic, "
+            "objective_key_message, visual_concept) байх ёстой."
+        )
+
+    posts, problems, seen, total = [], [], set(), 0
+    for n, row in enumerate(rows_iter, start=2):
+        if not any(v not in (None, "") for v in row):
+            continue
+        total += 1
+        if total > MAX_PLAN_ROWS:
+            problems.append(f"{MAX_PLAN_ROWS}-аас олон мөр байна. Үлдсэнийг оруулсангүй.")
+            break
+
+        def get(key):
+            i = col.get(key)
+            return row[i] if i is not None and i < len(row) else None
+
+        cid, title = cell_text(get("content_id")), cell_text(get("title"))
+        if not cid:
+            problems.append(f"{n}-р мөр: дугаар (content_id) хоосон байна.")
+            continue
+        if not title:
+            problems.append(f"{n}-р мөр ({cid}): сэдэв (topic) хоосон байна.")
+            continue
+        if cid in seen:
+            problems.append(f"{n}-р мөр ({cid}): энэ дугаар файлд давхар бичигдсэн байна.")
+            continue
+        try:
+            pdate = cell_date(get("publish_date"))
+        except ValueError as e:
+            problems.append(f"{n}-р мөр ({cid}): огноо «{e}» буруу байна. 2026-12-01 хэлбэрээр бичнэ үү.")
+            continue
+        seen.add(cid)
+        posts.append({
+            "content_id": cid,
+            "publish_date": pdate,
+            "platform": cell_text(get("platform")) or None,
+            "format": cell_text(get("format")) or None,
+            "title": title,
+            "body": cell_text(get("body")),
+            "visual_concept": cell_text(get("visual_concept")) or None,
+            "status": "pending",  # «Хүлээгдэж буй»
+        })
+    wb.close()
+    return posts, problems, total
+
+
+def existing_ids(ids: list) -> set:
+    """Supabase-д аль хэдийн байгаа дугааруудыг олно."""
+    found = set()
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        quoted = ",".join('"' + x.replace("\\", "\\\\").replace('"', '\\"') + '"' for x in chunk)
+        rows = supabase_get("content_drafts", {"select": "content_id", "content_id": f"in.({quoted})"})
+        found.update(r["content_id"] for r in rows)
+    return found
+
+
+def clean_imports():
+    now = datetime.now().timestamp()
+    for k in [k for k, v in IMPORTS.items() if now - v["time"] > 1800]:
+        IMPORTS.pop(k, None)
+
+
+@app.post("/content/import")
+def import_preview():
+    """1-р алхам: файлыг уншаад, хэдэн пост орохыг харуулж асууна. Юу ч хадгалахгүй."""
+    if not logged_in():
+        return redirect(url_for("login"))
+    check_csrf()
+    f = request.files.get("plan")
+    if not f or not f.filename:
+        flash("Excel файл сонгоно уу.", "error")
+        return redirect(url_for("content"))
+    if not f.filename.lower().endswith(".xlsx"):
+        flash("Зөвхөн Excel (.xlsx) файл оруулна уу.", "error")
+        return redirect(url_for("content"))
+    try:
+        posts, problems, total = parse_plan(f.stream)
+    except ValueError as e:
+        flash(str(e), "error")
+        return redirect(url_for("content"))
+    try:
+        have = existing_ids([p["content_id"] for p in posts])
+    except requests.RequestException as e:
+        resp = getattr(e, "response", None)
+        if resp is not None and resp.status_code == 400:
+            flash("Supabase дээр шинэ баганууд алга байна. supabase_3_content_plan.sql файлыг ажиллуулна уу.", "error")
+        else:
+            flash("Мэдээллийн сантай холбогдож чадсангүй. Дахин оролдоорой.", "error")
+        return redirect(url_for("content"))
+
+    plan = {
+        "filename": Path(f.filename).name[:120],
+        "total": total,
+        "new": [p for p in posts if p["content_id"] not in have],
+        "existing": [p["content_id"] for p in posts if p["content_id"] in have],
+        "problems": problems,
+    }
+    clean_imports()
+    token = secrets.token_urlsafe(16)
+    IMPORTS[token] = {"user": session["user"], "time": datetime.now().timestamp(), "plan": plan}
+    return render_panel(
+        "content", mode="import", plan=plan, token=token,
+        csrf=session.get("csrf", ""), nice_date=nice_date,
+    )
+
+
+@app.post("/content/import/confirm")
+def import_confirm():
+    """2-р алхам: «Тийм» дарсны дараа л Supabase-д нэмнэ."""
+    if not logged_in():
+        return redirect(url_for("login"))
+    check_csrf()
+    item = IMPORTS.pop(request.form.get("token", ""), None)
+    if not item or item["user"] != session["user"]:
+        flash("Оруулах хугацаа дууссан байна. Файлаа дахин сонгоно уу.", "error")
+        return redirect(url_for("content"))
+    posts = item["plan"]["new"]
+    added = 0
+    try:
+        for i in range(0, len(posts), 200):
+            # on_conflict + ignore-duplicates: ижил дугаартай пост байвал алгасна
+            url, key, _ = get_config()
+            headers = {
+                "apikey": key,
+                "Prefer": "resolution=ignore-duplicates,return=representation",
+            }
+            if key.startswith("eyJ"):
+                headers["Authorization"] = f"Bearer {key}"
+            r = requests.post(
+                f"{url}/rest/v1/content_drafts",
+                headers=headers,
+                params={"on_conflict": "content_id", "select": "id"},
+                json=posts[i:i + 200],
+                timeout=30,
+            )
+            r.raise_for_status()
+            added += len(r.json())
+    except requests.RequestException as e:
+        flash(http_error_text(e, "постуудыг нэмэх") + (f" ({added} пост нэмэгдсэн.)" if added else ""), "error")
+        return redirect(url_for("content"))
+    skipped = len(posts) - added
+    msg = f"{added} пост «Хүлээгдэж буй» төлөвтэй нэмэгдлээ."
+    if skipped:
+        msg += f" {skipped} пост аль хэдийн байсан тул алгаслаа."
+    flash(msg, "ok")
+    return redirect(url_for("content"))
+
+
+@app.post("/content/<draft_id>/<action>")
+def decide(draft_id: str, action: str):
+    """«Батлах» / «Татгалзах» товч: төлөвийг Supabase дээр солиод жагсаалт руу буцна."""
+    if not logged_in():
+        return redirect(url_for("login"))
+    if action not in ACTIONS or not secrets.compare_digest(
+        request.form.get("csrf", ""), session.get("csrf", "")
+    ):
+        abort(400)
+    try:
+        uuid.UUID(draft_id)
+    except ValueError:
+        abort(404)
+
+    new_status, done_word = ACTIONS[action]
+    try:
+        # Зөвхөн одоо ч «Хүлээгдэж буй» байгаа постыг өөрчилнө
+        rows = supabase_patch(
+            "content_drafts",
+            {"id": f"eq.{draft_id}", "status": f"in.({','.join(PENDING)})"},
+            {"status": new_status, "updated_at": datetime.now(timezone.utc).isoformat()},
+        )
+        if rows:
+            flash(f"«{rows[0]['title']}» пост {done_word}.", "ok")
+        else:
+            flash("Энэ постын төлөв аль хэдийн өөрчлөгдсөн байна.", "error")
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code in (401, 403):
+            flash("Самбарт постын төлөв өөрчлөх эрх алга байна. Supabase дээр эрх нээх хэрэгтэй.", "error")
+        else:
+            flash("Төлөвийг өөрчилж чадсангүй. Дахин оролдоорой.", "error")
+    except requests.RequestException:
+        flash("Мэдээллийн сантай холбогдож чадсангүй. Дахин оролдоорой.", "error")
+    return redirect(url_for("content"))
+
+
+@app.route("/bookings")
+def bookings():
+    if not logged_in():
+        return redirect(url_for("login"))
+    rows, error = [], None
+    try:
+        rows = supabase_get(
+            "bookings",
+            {
+                "select": "customer_name,phone,email,service,booking_time,status,note",
+                "order": "booking_time.asc",
+            },
+        )
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code in (401, 403):
+            error = "Самбарт захиалгын хүснэгтийг унших эрх алга байна. Supabase дээр эрх нээх хэрэгтэй."
+        else:
+            error = "Захиалгуудыг ачаалж чадсангүй. Хуудсаа шинэчлээд дахин оролдоорой."
+    except requests.RequestException:
+        error = "Захиалгуудыг ачаалж чадсангүй. Хуудсаа шинэчлээд дахин оролдоорой."
+    return render_panel(
+        "bookings",
+        bookings=rows,
+        error=error,
+        booking_status=BOOKING_STATUS,
+        nice_time=nice_time,
+    )
+
+
+@app.route("/facebook")
+def facebook():
+    if not logged_in():
+        return redirect(url_for("login"))
+    return render_panel("facebook")
+
+
+@app.route("/chat")
+def chat():
+    if not logged_in():
+        return redirect(url_for("login"))
+    return render_panel("chat")
+
+
+# ---------------------------------------------------------------------------
+# Аялал, Ажилтан
+# ---------------------------------------------------------------------------
+def http_error_text(e: requests.RequestException, doing: str) -> str:
+    resp = getattr(e, "response", None)
+    if resp is not None and resp.status_code in (401, 403):
+        return f"Самбарт {doing} эрх алга байна. Supabase дээр хүснэгт, эрхээ үүсгэх хэрэгтэй."
+    if resp is not None and resp.status_code == 404:
+        return "Энэ хүснэгт Supabase дээр олдсонгүй. SQL файлаа ажиллуулсан эсэхээ шалгана уу."
+    return f"{doing.capitalize()} чадсангүй. Түр хүлээгээд дахин оролдоорой."
+
+
+def check_csrf():
+    if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+        abort(400)
+
+
+def valid_id(row_id: str) -> str:
+    try:
+        return str(uuid.UUID(row_id))
+    except ValueError:
+        abort(404)
+
+
+def load_row(table: str, row_id: str):
+    rows = supabase_get(table, {"select": "*", "id": f"eq.{row_id}", "limit": 1})
+    if not rows:
+        flash("Энэ мөр олдсонгүй. Өөр хүн устгасан байж магадгүй.", "error")
+    return rows[0] if rows else None
+
+
+def crud_list(table: str):
+    if not logged_in():
+        return redirect(url_for("login"))
+    cfg = CRUD[table]
+    q = request.args.get("q", "").strip()[:100]
+    params = {"select": "*", "order": cfg["order"]}
+    flt = search_filter(cfg, q)
+    if flt:
+        params["or"] = flt
+    rows, error = [], None
+    try:
+        rows = supabase_get(table, params)
+    except requests.RequestException as e:
+        error = http_error_text(e, "мэдээллийг унших")
+    return render_panel(
+        table, mode="list", cfg=cfg, rows=rows, q=q, error=error, show_value=show_value,
+        messages=get_flashed_messages(with_categories=True),
+    )
+
+
+app.add_url_rule("/tours", "tours", crud_list, defaults={"table": "tours"})
+app.add_url_rule("/staff", "staff", crud_list, defaults={"table": "staff"})
+
+
+@app.route("/<any(tours,staff):table>/new", methods=["GET", "POST"])
+def crud_new(table: str):
+    if not logged_in():
+        return redirect(url_for("login"))
+    cfg = CRUD[table]
+    values, errors, error = {}, {}, None
+    if request.method == "POST":
+        check_csrf()
+        values, errors = read_form(cfg)
+        if not errors:
+            try:
+                rows = supabase_write("POST", table, {}, values, select=f"id,{cfg['label_field']}")
+                flash(f"«{rows[0][cfg['label_field']]}» амжилттай нэмэгдлээ.", "ok")
+                return redirect(url_for(table))
+            except requests.RequestException as e:
+                error = http_error_text(e, "шинээр нэмэх")
+        else:
+            error = "Улаанаар тэмдэглэсэн талбаруудыг шалгаад дахин хадгална уу."
+    return render_panel(
+        table, mode="form", cfg=cfg, values=values, errors=errors, error=error,
+        row_id=None, csrf=session.get("csrf", ""),
+    )
+
+
+@app.route("/<any(tours,staff):table>/<row_id>/edit", methods=["GET", "POST"])
+def crud_edit(table: str, row_id: str):
+    if not logged_in():
+        return redirect(url_for("login"))
+    cfg = CRUD[table]
+    row_id = valid_id(row_id)
+    errors, error = {}, None
+    if request.method == "POST":
+        check_csrf()
+        values, errors = read_form(cfg)
+        if not errors:
+            try:
+                values["updated_at"] = datetime.now(timezone.utc).isoformat()
+                rows = supabase_write(
+                    "PATCH", table, {"id": f"eq.{row_id}"}, values,
+                    select=f"id,{cfg['label_field']}",
+                )
+                if rows:
+                    flash(f"«{rows[0][cfg['label_field']]}» амжилттай хадгалагдлаа.", "ok")
+                else:
+                    flash("Энэ мөр олдсонгүй. Өөр хүн устгасан байж магадгүй.", "error")
+                return redirect(url_for(table))
+            except requests.RequestException as e:
+                error = http_error_text(e, "засах")
+        else:
+            error = "Улаанаар тэмдэглэсэн талбаруудыг шалгаад дахин хадгална уу."
+    else:
+        try:
+            values = load_row(table, row_id)
+        except requests.RequestException as e:
+            flash(http_error_text(e, "мэдээллийг унших"), "error")
+            values = None
+        if values is None:
+            return redirect(url_for(table))
+    return render_panel(
+        table, mode="form", cfg=cfg, values=values, errors=errors, error=error,
+        row_id=row_id, csrf=session.get("csrf", ""),
+    )
+
+
+@app.route("/<any(tours,staff):table>/<row_id>/delete", methods=["GET", "POST"])
+def crud_delete(table: str, row_id: str):
+    """GET: «Устгах уу?» гэж асууна. POST: зөвхөн «Тийм, устгах» дарсны дараа устгана."""
+    if not logged_in():
+        return redirect(url_for("login"))
+    cfg = CRUD[table]
+    row_id = valid_id(row_id)
+    if request.method == "POST":
+        check_csrf()
+        try:
+            rows = supabase_write(
+                "DELETE", table, {"id": f"eq.{row_id}"}, select=f"id,{cfg['label_field']}"
+            )
+            if rows:
+                flash(f"«{rows[0][cfg['label_field']]}» устгагдлаа.", "ok")
+            else:
+                flash("Энэ мөр аль хэдийн устгагдсан байна.", "error")
+        except requests.RequestException as e:
+            flash(http_error_text(e, "устгах"), "error")
+        return redirect(url_for(table))
+    try:
+        row = load_row(table, row_id)
+    except requests.RequestException as e:
+        flash(http_error_text(e, "мэдээллийг унших"), "error")
+        row = None
+    if row is None:
+        return redirect(url_for(table))
+    return render_panel(
+        table, mode="confirm", cfg=cfg, label=row[cfg["label_field"]],
+        csrf=session.get("csrf", ""),
+    )
+
+
+@app.post("/logout")
+def logout():
+    if logged_in():
+        check_csrf()
+    session.clear()
+    return redirect(url_for("login"))
+
+
+# ---------------------------------------------------------------------------
+# Хамгаалалтын тохиргоо, алдааны хуудсууд
+# ---------------------------------------------------------------------------
+@app.after_request
+def security_headers(resp):
+    resp.headers["X-Frame-Options"] = "DENY"                 # өөр сайтад нууцаар суулгахгүй
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    if request.endpoint != "static":
+        resp.headers["Cache-Control"] = "no-store"           # гарсны дараа "Буцах" дарахад харагдахгүй
+    return resp
+
+
+ERROR_PAGE = """<!doctype html><html lang="mn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · Самбар</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&family=Inter:wght@400&display=swap&subset=cyrillic" rel="stylesheet">
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#F5FAFF;color:#0840AE;font-family:Inter,system-ui,sans-serif;text-align:center;padding:24px}
+h1{font-family:Montserrat,system-ui,sans-serif;font-size:28px;margin:0 0 8px}p{color:#4A5D82;margin:0 0 24px}
+a{display:inline-block;background:#0840AE;color:#fff;text-decoration:none;font-family:Montserrat,system-ui,sans-serif;font-weight:700;padding:11px 22px;border-radius:999px}</style>
+</head><body><div><h1>{{ title }}</h1><p>{{ text }}</p><a href="{{ url_for('login') }}">Самбар руу буцах</a></div></body></html>"""
+
+ERRORS = {
+    400: ("Хүсэлт буруу байна", "Хуудас хуучирсан байж магадгүй. Самбар руу буцаад дахин оролдоорой."),
+    404: ("Хуудас олдсонгүй", "Таны хайсан хуудас байхгүй байна."),
+    405: ("Ийм үйлдэл боломжгүй", "Энэ хуудсанд ийм үйлдэл хийх боломжгүй."),
+    413: ("Файл хэт том байна", "5 МБ-аас бага хэмжээтэй Excel файл оруулна уу."),
+    500: ("Алдаа гарлаа", "Самбарт түр зуурын алдаа гарлаа. Дахин оролдоорой."),
+}
+
+
+def error_page(e):
+    code = getattr(e, "code", 500) or 500
+    title, text = ERRORS.get(code, ERRORS[500])
+    return render_template_string(ERROR_PAGE, title=title, text=text), code
+
+
+for _code in ERRORS:
+    app.register_error_handler(_code, error_page)
+
+
+if __name__ == "__main__":
+    if not get_config()[2]:
+        print("АНХААР: " + CONFIG_ERROR)
+    app.run(host="127.0.0.1", port=5000, debug=False)
