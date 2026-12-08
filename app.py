@@ -750,7 +750,10 @@ PAGE = """<!doctype html>
 {% endif %}
 </body></html>"""
 
-CONFIG_ERROR = "Самбарын тохиргоо дутуу байна: .env файлд Supabase-ийн хаяг, түлхүүрээ бичээрэй."
+CONFIG_ERROR = (
+    "Самбарын тохиргоо дутуу байна: SUPABASE_URL, SUPABASE_SECRET_KEY олдсонгүй. "
+    "Компьютер дээр .env файлд, сервер дээр орчны хувьсагч (Environment) хэсэгт бичээрэй."
+)
 
 
 EMAIL_RE = re.compile(r"[^@\s'\"(),;<>]+@[^@\s'\"(),;<>]+\.[^@\s'\"(),;<>]+")
