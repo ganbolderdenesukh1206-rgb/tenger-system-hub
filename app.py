@@ -2,9 +2,11 @@
 
 Ажиллуулах:  py app.py   ->   http://127.0.0.1:5000
 """
+import json
 import os
 import re
 import secrets
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -885,7 +887,9 @@ PLAN_COLUMNS = {  # бидний нэр: Excel-д байж болох баган
 }
 PLAN_REQUIRED = ("content_id", "title")
 MAX_PLAN_ROWS = 1000
-IMPORTS: dict = {}  # түр хадгалах: token -> {"user", "time", "plan"}
+# Түр хадгалах газар: сервер хэд хэдэн хуулбараар ажилласан ч бүгд нэг хавтсыг харна.
+IMPORT_DIR = Path(tempfile.gettempdir()) / "tenger_imports"
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
 
 def cell_text(value) -> str:
@@ -1001,9 +1005,34 @@ def existing_ids(ids: list) -> set:
 
 
 def clean_imports():
+    """30 минутаас удаан хадгалагдсан түр файлуудыг устгана."""
     now = datetime.now().timestamp()
-    for k in [k for k, v in IMPORTS.items() if now - v["time"] > 1800]:
-        IMPORTS.pop(k, None)
+    for p in IMPORT_DIR.glob("*.json"):
+        try:
+            if now - p.stat().st_mtime > 1800:
+                p.unlink()
+        except OSError:
+            pass
+
+
+def save_import(token: str, item: dict) -> None:
+    IMPORT_DIR.mkdir(parents=True, exist_ok=True)
+    (IMPORT_DIR / f"{token}.json").write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+
+
+def pop_import(token: str):
+    """Түр файлыг уншаад устгана (нэг удаа л ашиглана). Олдохгүй бол None."""
+    if not TOKEN_RE.match(token or ""):
+        return None
+    path = IMPORT_DIR / f"{token}.json"
+    try:
+        item = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink()
+    except (OSError, ValueError):
+        return None
+    if datetime.now().timestamp() - item.get("time", 0) > 1800:
+        return None
+    return item
 
 
 @app.post("/content/import")
@@ -1043,7 +1072,11 @@ def import_preview():
     }
     clean_imports()
     token = secrets.token_urlsafe(16)
-    IMPORTS[token] = {"user": session["user"], "time": datetime.now().timestamp(), "plan": plan}
+    try:
+        save_import(token, {"user": session["user"], "time": datetime.now().timestamp(), "plan": plan})
+    except OSError:
+        flash("Файлыг түр хадгалж чадсангүй. Дахин оролдоорой.", "error")
+        return redirect(url_for("content"))
     return render_panel(
         "content", mode="import", plan=plan, token=token,
         csrf=session.get("csrf", ""), nice_date=nice_date,
@@ -1056,7 +1089,7 @@ def import_confirm():
     if not logged_in():
         return redirect(url_for("login"))
     check_csrf()
-    item = IMPORTS.pop(request.form.get("token", ""), None)
+    item = pop_import(request.form.get("token", ""))
     if not item or item["user"] != session["user"]:
         flash("Оруулах хугацаа дууссан байна. Файлаа дахин сонгоно уу.", "error")
         return redirect(url_for("content"))
