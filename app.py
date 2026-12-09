@@ -115,7 +115,7 @@ def setup_flask(flask_app: Flask, max_upload: int):
 def run_server(flask_app: Flask, default_port: int):
     """`py app.py` / `py website.py`-ээр шууд асаахад: бүх хаягаас, платформын PORT дээр."""
     port = int(os.environ.get("PORT", default_port))
-    flask_app.run(host="0.0.0.0", port=port, debug=False)
+    flask_app.run(host="0.0.0.0", port=port, debug=False)  # nosec B104 - сервер дээр заавал хэрэгтэй
 
 
 app = Flask(__name__)
