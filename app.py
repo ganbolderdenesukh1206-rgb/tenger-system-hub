@@ -92,14 +92,15 @@ def supabase_patch(table: str, filters: dict, values: dict) -> list:
 # ---------------------------------------------------------------------------
 # Вэб апп
 # ---------------------------------------------------------------------------
-def setup_flask(flask_app: Flask, max_upload: int):
-    """Самбар, сайт хоёрт ижил тохиргоо."""
+def setup_flask(flask_app: Flask, max_upload: int, cookie_name: str = "session"):
+    """Самбар, сайт хоёрт ижил тохиргоо. Күүкины нэр өөр байх ёстой (нэг хаяг дээр ажиллана)."""
     env = load_env(BASE_DIR / ".env")
     # FLASK_SECRET_KEY өгөгдвөл сервер дахин асахад нэвтрэлт хадгалагдана.
     # Өгөөгүй бол санамсаргүй түлхүүр (дахин асахад бүгд дахин нэвтэрнэ).
     flask_app.secret_key = env.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
     on_server = bool(os.environ.get("PORT"))  # платформ PORT өгдөг = https сервер
     flask_app.config.update(
+        SESSION_COOKIE_NAME=cookie_name,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=on_server,      # сервер дээр күүкиг зөвхөн https-ээр
@@ -119,7 +120,7 @@ def run_server(flask_app: Flask, default_port: int):
 
 
 app = Flask(__name__)
-setup_flask(app, max_upload=5 * 1024 * 1024)  # оруулах файл 5 МБ-аас ихгүй
+setup_flask(app, max_upload=5 * 1024 * 1024, cookie_name="tt_admin")  # оруулах файл 5 МБ-аас ихгүй
 
 # Хүн олдохгүй үед ч хугацаа ижил байлгах хуурамч хэш
 DUMMY_HASH = bcrypt.hashpw(b"dummy", bcrypt.gensalt())
@@ -1402,6 +1403,24 @@ def error_page(e):
 
 for _code in ERRORS:
     app.register_error_handler(_code, error_page)
+
+
+# ---------------------------------------------------------------------------
+# Сервер дээр (gunicorn app:app): нэг хаяг дээр хоёулаа
+#   /        -> хэрэглэгчийн вэб сайт (website.py)
+#   /admin   -> ажилчдын самбар (энэ файл)
+# ---------------------------------------------------------------------------
+dashboard = app
+
+if __name__ != "__main__":
+    try:
+        import website
+        from werkzeug.middleware.dispatcher import DispatcherMiddleware
+
+        app = DispatcherMiddleware(website.app, {"/admin": dashboard})
+    except AttributeError:
+        # website.py өөрөө энэ файлыг ачаалж байх үед (py website.py) хослуулахгүй
+        pass
 
 
 if __name__ == "__main__":
