@@ -883,17 +883,12 @@ def slide_key(d: dict):
 
 
 def group_cards(rows: list) -> list:
-    """Ижил poster_id-тай (байхгүй бол ижил content_id-тай) мөрүүдийг нэг карт болгоно
-    (мөр бүр = нэг слайд). Аль аль нь хоосон мөр өөрөө нэг карт болно."""
+    """Ижил content_id-тай мөрүүдийг нэг карт болгоно (мөр бүр = нэг слайд).
+    content_id хоосон мөр өөрөө нэг карт болно."""
     groups, order = {}, []
     for r in rows:
-        pid, cid = r.get("poster_id"), r.get("content_id")
-        if pid not in (None, ""):
-            key = ("poster", str(pid))
-        elif cid not in (None, ""):
-            key = ("content", str(cid))
-        else:
-            key = ("row", r.get("id"))
+        cid = str(r.get("content_id") or "").strip()
+        key = ("content", cid) if cid else ("row", r.get("id"))
         if key not in groups:
             groups[key] = []
             order.append(key)
@@ -916,7 +911,6 @@ def group_cards(rows: list) -> list:
         fb_id = next((x.get("fb_post_id") for x in slides if x.get("fb_post_id")), None)
         cards.append({
             "id": first.get("id"),
-            "poster_id": key[1] if key[0] == "poster" else None,
             "title": first.get("title"),
             "platform": first.get("platform"),
             "format": first.get("format"),
@@ -1263,14 +1257,14 @@ def import_confirm():
 DECIDED = ("approved", "rejected", "published")  # шийдвэр гарсан төлөвүүд
 
 
-def send_to_n8n(poster_id: str):
-    """.env-ийн N8N_WEBHOOK_URL руу {"poster_id": "..."} илгээнэ.
+def send_to_n8n(content_id: str):
+    """.env-ийн N8N_WEBHOOK_URL руу {"content_id": "..."} илгээнэ.
     Буцаах: True = амжилттай, False = алдаа, None = хаяг тохируулаагүй."""
     url = load_env(BASE_DIR / ".env").get("N8N_WEBHOOK_URL", "").strip()
     if not re.match(r"^https?://", url):
         return None
     try:
-        r = requests.post(url, json={"poster_id": poster_id}, timeout=(5, 15))
+        r = requests.post(url, json={"content_id": content_id}, timeout=(5, 15))
     except requests.RequestException as e:
         dashboard.logger.warning("n8n холболтын алдаа: %s", type(e).__name__)  # хаягийг бичихгүй
         return False
@@ -1300,7 +1294,7 @@ def decide(draft_id: str, action: str):
     ):
         abort(400)
     try:
-        # Нэг картын бүх слайд (ижил poster_id) хамт өөрчлөгдөнө
+        # Нэг картын бүх слайд (ижил content_id) хамт өөрчлөгдөнө
         ids = [str(uuid.UUID(x)) for x in [draft_id] + request.form.getlist("ids")[:50]]
     except ValueError:
         abort(404)
@@ -1323,8 +1317,7 @@ def decide(draft_id: str, action: str):
             return redirect(url_for("content"))
         msg = f"«{rows[0]['title']}» пост {done_word}" + (f" ({len(rows)} слайд)" if len(rows) > 1 else "") + "."
         if action == "approve":
-            poster_id = str(row.get("poster_id") or content_id or row["id"])
-            sent = send_to_n8n(poster_id)
+            sent = send_to_n8n(content_id or row["id"])
             if sent is None:
                 flash(msg + " n8n хаяг (N8N_WEBHOOK_URL) тохируулаагүй тул n8n руу илгээсэнгүй.", "error")
             elif not sent:
