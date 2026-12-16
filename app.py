@@ -532,7 +532,7 @@ PAGE = """<!doctype html>
     {% if plan.new %}
       <div class="confirm ask">
         <h2>{{ plan.new|length }} постыг Контент цэсэнд нэмэх үү?</h2>
-        <p>Бүгд <strong>«Хүлээгдэж буй»</strong> төлөвтэй орно. Дараа нь нэг бүрчлэн батлах эсвэл татгалзах боломжтой.</p>
+        {% if 'status' in plan.columns %}<p>Бүгд <strong>«Хүлээгдэж буй»</strong> төлөвтэй орно. Дараа нь нэг бүрчлэн батлах эсвэл татгалзах боломжтой.</p>{% endif %}
         <div class="form-actions">
           <form method="post" action="{{ url_for('import_confirm') }}">
             <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -544,15 +544,17 @@ PAGE = """<!doctype html>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Дугаар</th><th>Огноо</th><th>Платформ</th><th>Хэлбэр</th><th>Сэдэв</th></tr></thead>
+          {% set c = plan.columns %}
+          <thead><tr><th>Дугаар</th>{% if 'publish_date' in c %}<th>Огноо</th>{% endif %}{% if 'platform' in c %}<th>Платформ</th>{% endif %}{% if 'format' in c %}<th>Хэлбэр</th>{% endif %}<th>Сэдэв</th>{% if 'view_link' in c %}<th>Линк</th>{% endif %}</tr></thead>
           <tbody>
           {% for r in plan.new %}
             <tr>
               <td class="nowrap">{{ r.content_id }}</td>
-              <td class="nowrap">{{ nice_date(r.publish_date) if r.publish_date else '—' }}</td>
-              <td>{{ r.platform or '—' }}</td>
-              <td>{{ r.format or '—' }}</td>
+              {% if 'publish_date' in c %}<td class="nowrap">{{ nice_date(r.publish_date) if r.publish_date else '—' }}</td>{% endif %}
+              {% if 'platform' in c %}<td>{{ r.platform or '—' }}</td>{% endif %}
+              {% if 'format' in c %}<td>{{ r.format or '—' }}</td>{% endif %}
               <td><strong>{{ r.title }}</strong></td>
+              {% if 'view_link' in c %}<td>{{ r.view_link or '—' }}</td>{% endif %}
             </tr>
           {% endfor %}
           </tbody>
@@ -576,19 +578,17 @@ PAGE = """<!doctype html>
         </form>
       </div>
     </div>
-    {% if not plan_ready %}
-      <div class="err" role="status">«Төлөвлөгөө оруулах» ажиллахын тулд Supabase дээр <strong>supabase_3_content_plan.sql</strong> файлыг нэг удаа ажиллуулна уу.</div>
-    {% endif %}
     {% for kind, msg in messages %}
       <div class="{{ 'err' if kind == 'error' else 'note' }}" role="status">{{ msg }}</div>
     {% endfor %}
     {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
     {% for d in drafts %}
       {% set st = status.get(d.status, (d.status, 'st-draft')) %}
-      <article class="post {{ '' if d.status in pending else 'decided' }}">
+      {% set link = safe_link(d.view_link) %}
+      <article class="post {{ 'decided' if has_status and d.status not in pending else '' }}">
         <div class="post-head">
           <h2>{{ d.title }}</h2>
-          {% if d.status in pending %}
+          {% if has_status and d.status in pending %}
           <div class="actions">
             <form method="post" action="{{ url_for('decide', draft_id=d.id, action='approve') }}">
               <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -602,11 +602,12 @@ PAGE = """<!doctype html>
           {% endif %}
         </div>
         <div class="meta">
-          <span class="tag {{ st[1] }}">{{ st[0] }}</span>
+          {% if d.status %}<span class="tag {{ st[1] }}">{{ st[0] }}</span>{% endif %}
           {% if d.platform %}<span>{{ d.platform }}</span>{% endif %}
           {% if d.format %}<span>· {{ d.format }}</span>{% endif %}
           {% if d.publish_date %}<span>· Нийтлэх: <strong>{{ nice_date(d.publish_date) }}</strong></span>
-          {% else %}<span>· {{ nice_date(d.created_at) }}</span>{% endif %}
+          {% elif d.created_at %}<span>· {{ nice_date(d.created_at) }}</span>{% endif %}
+          {% if link %}<span>· <a href="{{ link }}" target="_blank" rel="noopener noreferrer">Үзэх ↗</a></span>{% endif %}
           {% if d.content_id %}<span class="cid">{{ d.content_id }}</span>{% endif %}
         </div>
         {% if d.body %}<p>{{ d.body }}</p>{% endif %}
@@ -836,36 +837,49 @@ def dashboard():
     return redirect(url_for("content"))
 
 
+def draft_sort_key(d: dict):
+    """Огноотой бол огноогоор, үгүй бол дугаар, дараа нь гарчгаар эрэмбэлнэ."""
+    return (
+        d.get("publish_date") or "9999",
+        str(d.get("content_id") or "~"),
+        str(d.get("title") or ""),
+    )
+
+
+def safe_link(value):
+    """Зөвхөн http(s) холбоосыг дарагдахуйц болгоно (javascript: гэх мэтийг хаана)."""
+    text = str(value or "").strip()
+    return text if re.match(r"^https?://", text, re.I) else None
+
+
+def table_columns(table: str) -> set:
+    """Supabase-аас хүснэгтийн одоогийн баганын нэрсийг авна."""
+    url, key, _ = get_config()
+    headers = {"apikey": key, "Accept": "application/openapi+json"}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {key}"
+    r = requests.get(f"{url}/rest/v1/", headers=headers, timeout=20)
+    r.raise_for_status()
+    return set(r.json().get("definitions", {}).get(table, {}).get("properties", {}))
+
+
 @app.route("/content")
 def content():
     if not logged_in():
         return redirect(url_for("login"))
-    drafts, error, plan_ready = [], None, True
+    drafts, error = [], None
     try:
-        drafts = supabase_get(
-            "content_drafts",
-            {
-                "select": "id,title,body,platform,status,created_at,content_id,publish_date,format,visual_concept",
-                "order": "publish_date.asc.nullslast,created_at.desc",
-            },
-        )
-    except requests.HTTPError:
-        # Шинэ баганууд Supabase-д хараахан нэмэгдээгүй бол хуучин байдлаар харуулна
-        plan_ready = False
-        try:
-            drafts = supabase_get(
-                "content_drafts",
-                {"select": "id,title,body,platform,status,created_at", "order": "created_at.desc"},
-            )
-        except requests.RequestException:
-            error = "Постуудыг ачаалж чадсангүй. Хуудсаа шинэчлээд дахин оролдоорой."
+        # Хүснэгтэд ямар багана байгаагаас үл хамааран бүгдийг авна (бүтэц өөрчлөгдөж болно)
+        drafts = supabase_get("content_drafts", {"select": "*"})
+        drafts.sort(key=draft_sort_key)
     except requests.RequestException:
         error = "Постуудыг ачаалж чадсангүй. Хуудсаа шинэчлээд дахин оролдоорой."
     return render_panel(
         "content",
         drafts=drafts,
         error=error,
-        plan_ready=plan_ready,
+        has_status=any("status" in d for d in drafts),
+        safe_link=safe_link,
         status=STATUS,
         pending=PENDING,
         nice_date=nice_date,
@@ -885,6 +899,7 @@ PLAN_COLUMNS = {  # бидний нэр: Excel-д байж болох баган
     "title": ["topic", "сэдэв"],
     "body": ["objective_key_message", "key_message", "гол санаа"],
     "visual_concept": ["visual_concept", "зургийн санаа"],
+    "view_link": ["view_link", "link", "линк", "холбоос", "url"],
 }
 PLAN_REQUIRED = ("content_id", "title")
 MAX_PLAN_ROWS = 1000
@@ -988,7 +1003,8 @@ def parse_plan(file_storage):
             "title": title,
             "body": cell_text(get("body")),
             "visual_concept": cell_text(get("visual_concept")) or None,
-            "status": "pending",  # «Хүлээгдэж буй»
+            "view_link": cell_text(get("view_link")) or None,
+            "status": "pending",  # «Хүлээгдэж буй» (хүснэгтэд status байвал)
         })
     wb.close()
     return posts, problems, total
@@ -1055,13 +1071,15 @@ def import_preview():
         flash(str(e), "error")
         return redirect(url_for("content"))
     try:
+        cols = table_columns("content_drafts")
+        if not {"content_id", "title"} <= cols:
+            flash("Supabase-ийн content_drafts хүснэгтэд content_id, title багана байх ёстой.", "error")
+            return redirect(url_for("content"))
+        # Хүснэгтэд байхгүй баганыг илгээхгүй (хүснэгтийн бүтэц өөрчлөгдөж болно)
+        posts = [{k: v for k, v in p.items() if k in cols} for p in posts]
         have = existing_ids([p["content_id"] for p in posts])
-    except requests.RequestException as e:
-        resp = getattr(e, "response", None)
-        if resp is not None and resp.status_code == 400:
-            flash("Supabase дээр шинэ баганууд алга байна. supabase_3_content_plan.sql файлыг ажиллуулна уу.", "error")
-        else:
-            flash("Мэдээллийн сантай холбогдож чадсангүй. Дахин оролдоорой.", "error")
+    except requests.RequestException:
+        flash("Мэдээллийн сантай холбогдож чадсангүй. Дахин оролдоорой.", "error")
         return redirect(url_for("content"))
 
     plan = {
@@ -1070,6 +1088,7 @@ def import_preview():
         "new": [p for p in posts if p["content_id"] not in have],
         "existing": [p["content_id"] for p in posts if p["content_id"] in have],
         "problems": problems,
+        "columns": sorted(cols),
     }
     clean_imports()
     token = secrets.token_urlsafe(16)
@@ -1113,13 +1132,24 @@ def import_confirm():
                 json=posts[i:i + 200],
                 timeout=30,
             )
+            if r.status_code == 400 and "42P10" in r.text:
+                # content_id дээр давхардал хориглох индекс алга: энгийнээр нэмнэ
+                # (давхардлыг 1-р алхамд аль хэдийн шүүсэн)
+                r = requests.post(
+                    f"{url}/rest/v1/content_drafts",
+                    headers={**headers, "Prefer": "return=representation"},
+                    params={"select": "id"},
+                    json=posts[i:i + 200],
+                    timeout=30,
+                )
             r.raise_for_status()
             added += len(r.json())
     except requests.RequestException as e:
         flash(http_error_text(e, "постуудыг нэмэх") + (f" ({added} пост нэмэгдсэн.)" if added else ""), "error")
         return redirect(url_for("content"))
     skipped = len(posts) - added
-    msg = f"{added} пост «Хүлээгдэж буй» төлөвтэй нэмэгдлээ."
+    has_status = bool(posts) and "status" in posts[0]
+    msg = f"{added} пост" + (" «Хүлээгдэж буй» төлөвтэй" if has_status else "") + " нэмэгдлээ."
     if skipped:
         msg += f" {skipped} пост аль хэдийн байсан тул алгаслаа."
     flash(msg, "ok")
