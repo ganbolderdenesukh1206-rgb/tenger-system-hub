@@ -557,7 +557,7 @@ def contact():
         })
     except requests.RequestException:
         flash("Уучлаарай, хүсэлтийг илгээж чадсангүй. Түр хүлээгээд дахин оролдоорой.", "err")
-        return render_home(f), 503
+        return render_home(f), 200  # 5xx бол idolab өөрийн «засвартай» хуудсаар солино
     _sent[ip].append(now)
     flash(f"Баярлалаа, {f['name']}! Таны хүсэлт бидэнд ирлээ. Удахгүй холбогдоно.", "ok")
     return redirect(url_for("home") + "#contact")
@@ -575,6 +575,8 @@ _ai_calls: dict = {}
 _tours_cache = {"time": 0.0, "rows": []}
 
 
+# Анхаар: алдааг 200 кодоор буцаана. idolab 5xx хариуг өөрийн хуудсаар сольдог тул
+# хэрэглэгч бидний ойлгомжтой мэдэгдлийг харахгүй болно.
 def ai_config():
     env = load_env(BASE_DIR / ".env")
     key = env.get("OPENAI_API_KEY", "")
@@ -667,7 +669,7 @@ def chat():
 
     key, model, ok = ai_config()
     if not ok:
-        return {"error": "AI туслах одоогоор тохируулагдаагүй байна. «Холбоо барих» маягтаар асуултаа үлдээгээрэй."}, 503
+        return {"error": "AI туслах одоогоор тохируулагдаагүй байна. «Холбоо барих» маягтаар асуултаа үлдээгээрэй."}, 200
     _ai_calls[ip].append(now)
     try:
         r = requests.post(
@@ -692,9 +694,9 @@ def chat():
     except (requests.RequestException, KeyError, IndexError, ValueError) as e:
         if not isinstance(e, requests.HTTPError):
             app.logger.warning("OpenAI холболтын алдаа: %s", type(e).__name__)
-        return {"error": "Уучлаарай, яг одоо хариулж чадсангүй. Түр хүлээгээд дахин асуугаарай."}, 502
+        return {"error": "Уучлаарай, яг одоо хариулж чадсангүй. Түр хүлээгээд дахин асуугаарай."}, 200
     if not reply:
-        return {"error": "Уучлаарай, хариулт гарсангүй. Асуултаа өөрөөр бичээд үзээрэй."}, 502
+        return {"error": "Уучлаарай, хариулт гарсангүй. Асуултаа өөрөөр бичээд үзээрэй."}, 200
     return {"reply": reply[:3000]}
 
 
