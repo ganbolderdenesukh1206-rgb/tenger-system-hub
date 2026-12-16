@@ -883,12 +883,17 @@ def slide_key(d: dict):
 
 
 def group_cards(rows: list) -> list:
-    """Ижил poster_id-тай мөрүүдийг нэг карт болгоно (мөр бүр = нэг слайд).
-    poster_id байхгүй мөр өөрөө нэг карт болно."""
+    """Ижил poster_id-тай (байхгүй бол ижил content_id-тай) мөрүүдийг нэг карт болгоно
+    (мөр бүр = нэг слайд). Аль аль нь хоосон мөр өөрөө нэг карт болно."""
     groups, order = {}, []
     for r in rows:
-        pid = r.get("poster_id")
-        key = ("poster", str(pid)) if pid not in (None, "") else ("row", r.get("id"))
+        pid, cid = r.get("poster_id"), r.get("content_id")
+        if pid not in (None, ""):
+            key = ("poster", str(pid))
+        elif cid not in (None, ""):
+            key = ("content", str(cid))
+        else:
+            key = ("row", r.get("id"))
         if key not in groups:
             groups[key] = []
             order.append(key)
@@ -964,6 +969,9 @@ def content():
     try:
         # Хүснэгтэд ямар багана байгаагаас үл хамааран бүгдийг авна (бүтэц өөрчлөгдөж болно)
         rows = supabase_get("content_drafts", {"select": "*"})
+        for r in rows:
+            if isinstance(r.get("status"), str):
+                r["status"] = r["status"].strip()  # "draft\r\n" -> "draft"
         rows.sort(key=draft_sort_key)
         drafts = group_cards(rows)
     except requests.RequestException:
@@ -1252,6 +1260,25 @@ def import_confirm():
     return redirect(url_for("content"))
 
 
+DECIDED = ("approved", "rejected", "published")  # шийдвэр гарсан төлөвүүд
+
+
+def send_to_n8n(poster_id: str):
+    """.env-ийн N8N_WEBHOOK_URL руу {"poster_id": "..."} илгээнэ.
+    Буцаах: True = амжилттай, False = алдаа, None = хаяг тохируулаагүй."""
+    url = load_env(BASE_DIR / ".env").get("N8N_WEBHOOK_URL", "").strip()
+    if not re.match(r"^https?://", url):
+        return None
+    try:
+        r = requests.post(url, json={"poster_id": poster_id}, timeout=(5, 15))
+    except requests.RequestException as e:
+        dashboard.logger.warning("n8n холболтын алдаа: %s", type(e).__name__)  # хаягийг бичихгүй
+        return False
+    if not r.ok:
+        dashboard.logger.warning("n8n алдаа: %s", r.status_code)
+    return r.ok
+
+
 def status_update(new_status: str) -> dict:
     """updated_at багана хүснэгтэд байвал л шинэчилнэ (бүтэц өөрчлөгдөж болно)."""
     values = {"status": new_status}
@@ -1280,16 +1307,32 @@ def decide(draft_id: str, action: str):
 
     new_status, done_word = ACTIONS[action]
     try:
-        # Зөвхөн одоо ч «Хүлээгдэж буй» байгаа постыг өөрчилнө
-        rows = supabase_patch(
-            "content_drafts",
-            {"id": f"in.({','.join(ids)})", "status": f"in.({','.join(PENDING)})"},
-            status_update(new_status),
-        )
-        if rows:
-            flash(f"«{rows[0]['title']}» пост {done_word}.", "ok")
-        else:
+        found = supabase_get("content_drafts", {"select": "*", "id": f"eq.{ids[0]}", "limit": 1})
+        if not found:
+            flash("Энэ пост олдсонгүй. Хуудсаа шинэчлээд үзээрэй.", "error")
+            return redirect(url_for("content"))
+        row = found[0]
+        content_id = str(row.get("content_id") or "").strip()
+        # Ижил content_id-тай БҮХ мөр (слайд) хамт өөрчлөгдөнө; content_id хоосон бол картын мөрүүд
+        filters = {"content_id": f"eq.{content_id}"} if content_id else {"id": f"in.({','.join(ids)})"}
+        # Шийдвэр гараагүй (Хүлээгдэж буй) мөрүүдийг л өөрчилнө
+        filters["status"] = f"not.in.({','.join(DECIDED)})"
+        rows = supabase_patch("content_drafts", filters, status_update(new_status))
+        if not rows:
             flash("Энэ постын төлөв аль хэдийн өөрчлөгдсөн байна.", "error")
+            return redirect(url_for("content"))
+        msg = f"«{rows[0]['title']}» пост {done_word}" + (f" ({len(rows)} слайд)" if len(rows) > 1 else "") + "."
+        if action == "approve":
+            poster_id = str(row.get("poster_id") or content_id or row["id"])
+            sent = send_to_n8n(poster_id)
+            if sent is None:
+                flash(msg + " n8n хаяг (N8N_WEBHOOK_URL) тохируулаагүй тул n8n руу илгээсэнгүй.", "error")
+            elif not sent:
+                flash(msg + " Гэхдээ n8n руу илгээж чадсангүй. n8n ажиллаж байгаа эсэхийг шалгаарай.", "error")
+            else:
+                flash(msg + " n8n руу илгээлээ.", "ok")
+        else:
+            flash(msg, "ok")
     except requests.HTTPError as e:
         if e.response is not None and e.response.status_code in (401, 403):
             flash("Самбарт постын төлөв өөрчлөх эрх алга байна. Supabase дээр эрх нээх хэрэгтэй.", "error")
