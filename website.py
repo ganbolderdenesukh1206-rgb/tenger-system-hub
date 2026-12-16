@@ -678,7 +678,7 @@ def chat():
                 "messages": [{"role": "system", "content": system_prompt()}] + history,
                 "max_completion_tokens": 600,
             },
-            timeout=45,
+            timeout=(5, 20),  # сервер 30 секундэд хүсэлтийг тасалдаг тул түүнээс өмнө дуусгана
         )
         if not r.ok:
             # Терминалд зөвхөн алдааны төрлийг бичнэ (түлхүүр, асуулт бичихгүй)
