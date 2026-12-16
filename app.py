@@ -144,7 +144,7 @@ STATUS = {
     "pending": ("Хүлээгдэж буй", "st-ready"),
     "approved": ("Батлагдсан", "st-published"),
     "rejected": ("Татгалзсан", "st-cancelled"),
-    "published": ("Нийтэлсэн", "st-sent"),
+    "published": ("Нийтлэгдсэн", "st-live"),
 }
 
 # Шийдвэр гараагүй (батлах/татгалзах боломжтой) төлөвүүд
@@ -449,7 +449,14 @@ PAGE = """<!doctype html>
   .st-draft{background:#E4F4FD;color:var(--primary)}
   .st-ready{background:var(--accent);color:#3A1F00}
   .st-published{background:var(--primary);color:var(--white)}
+  .st-live{background:#14532D;color:#FFFFFF}  /* «Нийтлэгдсэн»: хар ногоон */
   .post p{margin:0;color:#1A2B4F;white-space:pre-wrap}
+  .slides{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-top:12px}
+  .slide{background:var(--neutral);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px;color:#1A2B4F}
+  .slide b{display:block;font-family:var(--heading);font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:4px}
+  .slide img{display:block;width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;margin-bottom:6px;background:var(--white)}
+  .slide a{font-weight:500}
+  .fb-link{font-weight:600}
   .empty{background:var(--white);border:1px dashed var(--line);border-radius:14px;padding:32px;text-align:center;color:var(--muted)}
 
   @media (max-width:820px){
@@ -584,20 +591,20 @@ PAGE = """<!doctype html>
     {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
     {% for d in drafts %}
       {% set st = status.get(d.status, (d.status, 'st-draft')) %}
-      {% set link = safe_link(d.view_link) %}
+      {% set multi = d.slides|length > 1 %}
+      {% set link = safe_link(d.view_link) if not multi else None %}
       <article class="post {{ 'decided' if has_status and d.status not in pending else '' }}">
         <div class="post-head">
           <h2>{{ d.title }}</h2>
-          {% if has_status and d.status in pending %}
+          {% if has_status and d.pending_ids %}
           <div class="actions">
-            <form method="post" action="{{ url_for('decide', draft_id=d.id, action='approve') }}">
+            {% for action, label, cls in [('approve', 'Батлах', 'act-ok'), ('reject', 'Татгалзах', 'act-no')] %}
+            <form method="post" action="{{ url_for('decide', draft_id=d.pending_ids[0], action=action) }}">
               <input type="hidden" name="csrf" value="{{ csrf }}">
-              <button class="act act-ok" type="submit">Батлах</button>
+              {% for sid in d.pending_ids[1:] %}<input type="hidden" name="ids" value="{{ sid }}">{% endfor %}
+              <button class="act {{ cls }}" type="submit">{{ label }}</button>
             </form>
-            <form method="post" action="{{ url_for('decide', draft_id=d.id, action='reject') }}">
-              <input type="hidden" name="csrf" value="{{ csrf }}">
-              <button class="act act-no" type="submit">Татгалзах</button>
-            </form>
+            {% endfor %}
           </div>
           {% endif %}
         </div>
@@ -606,12 +613,28 @@ PAGE = """<!doctype html>
           {% if d.platform %}<span>{{ d.platform }}</span>{% endif %}
           {% if d.format %}<span>· {{ d.format }}</span>{% endif %}
           {% if d.publish_date %}<span>· Нийтлэх: <strong>{{ nice_date(d.publish_date) }}</strong></span>
-          {% elif d.created_at %}<span>· {{ nice_date(d.created_at) }}</span>{% endif %}
+          {% elif d.created_at and not d.published_at %}<span>· {{ nice_date(d.created_at) }}</span>{% endif %}
+          {% if d.published_at %}<span>· Нийтэлсэн: <strong>{{ nice_time(d.published_at) }}</strong></span>{% endif %}
+          {% if multi %}<span>· {{ d.slides|length }} слайд</span>{% endif %}
+          {% if d.fb_link %}<span>· <a class="fb-link" href="{{ d.fb_link }}" target="_blank" rel="noopener noreferrer">Facebook-т харах ↗</a></span>{% endif %}
           {% if link %}<span>· <a href="{{ link }}" target="_blank" rel="noopener noreferrer">Үзэх ↗</a></span>{% endif %}
           {% if d.content_id %}<span class="cid">{{ d.content_id }}</span>{% endif %}
         </div>
         {% if d.body %}<p>{{ d.body }}</p>{% endif %}
         {% if d.visual_concept %}<details class="visual"><summary>Зургийн санаа</summary><div>{{ d.visual_concept }}</div></details>{% endif %}
+        {% if multi %}
+        <div class="slides">
+          {% for sl in d.slides %}
+            {% set sl_link = safe_link(sl.view_link) %}
+            <div class="slide">
+              <b>{{ loop.index }}-р слайд</b>
+              {% if sl_link and image_re.search(sl_link) %}<img src="{{ sl_link }}" alt="{{ loop.index }}-р слайд" loading="lazy">{% endif %}
+              {% if sl.title and (loop.first == false) and sl.title != d.title %}<div>{{ sl.title }}</div>{% endif %}
+              {% if sl_link %}<a href="{{ sl_link }}" target="_blank" rel="noopener noreferrer">Үзэх ↗</a>{% endif %}
+            </div>
+          {% endfor %}
+        </div>
+        {% endif %}
       </article>
     {% else %}
       {% if not error %}<div class="empty">Одоогоор ноорог пост алга байна.</div>{% endif %}
@@ -837,6 +860,76 @@ def dashboard():
     return redirect(url_for("content"))
 
 
+SLIDE_ORDER_COLUMNS = ("slide_no", "slide_number", "slide_index", "slide", "position")
+FB_ID_RE = re.compile(r"^[0-9A-Za-z_.-]{1,100}$")
+IMAGE_RE = re.compile(r"\.(png|jpe?g|webp|gif)(\?.*)?$", re.I)
+
+
+def fb_link(value):
+    """fb_post_id -> https://facebook.com/[fb_post_id] (зөвхөн тоо, үсэг, _ . - тэмдэгттэй бол)."""
+    text = str(value or "").strip()
+    return f"https://facebook.com/{text}" if FB_ID_RE.match(text) else None
+
+
+def slide_key(d: dict):
+    for col in SLIDE_ORDER_COLUMNS:
+        v = d.get(col)
+        if v not in (None, ""):
+            try:
+                return (0, float(v), "")
+            except (TypeError, ValueError):
+                return (0, 0.0, str(v))
+    return (1, 0.0, str(d.get("content_id") or d.get("created_at") or ""))
+
+
+def group_cards(rows: list) -> list:
+    """Ижил poster_id-тай мөрүүдийг нэг карт болгоно (мөр бүр = нэг слайд).
+    poster_id байхгүй мөр өөрөө нэг карт болно."""
+    groups, order = {}, []
+    for r in rows:
+        pid = r.get("poster_id")
+        key = ("poster", str(pid)) if pid not in (None, "") else ("row", r.get("id"))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+
+    cards = []
+    for key in order:
+        slides = sorted(groups[key], key=slide_key)
+        first = slides[0]
+        statuses = [x.get("status") for x in slides if x.get("status")]
+        if statuses and all(x == statuses[0] for x in statuses):
+            status = statuses[0]
+        elif "published" in statuses:
+            status = "published"
+        elif any(x in PENDING for x in statuses):
+            status = "pending"
+        else:
+            status = statuses[0] if statuses else None
+        published = sorted((x.get("published_at") for x in slides if x.get("published_at")), reverse=True)
+        fb_id = next((x.get("fb_post_id") for x in slides if x.get("fb_post_id")), None)
+        cards.append({
+            "id": first.get("id"),
+            "poster_id": key[1] if key[0] == "poster" else None,
+            "title": first.get("title"),
+            "platform": first.get("platform"),
+            "format": first.get("format"),
+            "publish_date": first.get("publish_date"),
+            "created_at": first.get("created_at"),
+            "content_id": first.get("content_id"),
+            "body": first.get("body"),
+            "visual_concept": first.get("visual_concept"),
+            "view_link": first.get("view_link"),
+            "status": status,
+            "published_at": published[0] if published else None,
+            "fb_link": fb_link(fb_id),
+            "slides": slides,
+            "pending_ids": [x["id"] for x in slides if x.get("status") in PENDING and x.get("id")],
+        })
+    return cards
+
+
 def draft_sort_key(d: dict):
     """Огноотой бол огноогоор, үгүй бол дугаар, дараа нь гарчгаар эрэмбэлнэ."""
     return (
@@ -870,16 +963,19 @@ def content():
     drafts, error = [], None
     try:
         # Хүснэгтэд ямар багана байгаагаас үл хамааран бүгдийг авна (бүтэц өөрчлөгдөж болно)
-        drafts = supabase_get("content_drafts", {"select": "*"})
-        drafts.sort(key=draft_sort_key)
+        rows = supabase_get("content_drafts", {"select": "*"})
+        rows.sort(key=draft_sort_key)
+        drafts = group_cards(rows)
     except requests.RequestException:
         error = "Постуудыг ачаалж чадсангүй. Хуудсаа шинэчлээд дахин оролдоорой."
     return render_panel(
         "content",
         drafts=drafts,
         error=error,
-        has_status=any("status" in d for d in drafts),
+        has_status=any(d["status"] for d in drafts),
         safe_link=safe_link,
+        nice_time=nice_time,
+        image_re=IMAGE_RE,
         status=STATUS,
         pending=PENDING,
         nice_date=nice_date,
@@ -1156,6 +1252,17 @@ def import_confirm():
     return redirect(url_for("content"))
 
 
+def status_update(new_status: str) -> dict:
+    """updated_at багана хүснэгтэд байвал л шинэчилнэ (бүтэц өөрчлөгдөж болно)."""
+    values = {"status": new_status}
+    try:
+        if "updated_at" in table_columns("content_drafts"):
+            values["updated_at"] = datetime.now(timezone.utc).isoformat()
+    except requests.RequestException:
+        pass
+    return values
+
+
 @app.post("/content/<draft_id>/<action>")
 def decide(draft_id: str, action: str):
     """«Батлах» / «Татгалзах» товч: төлөвийг Supabase дээр солиод жагсаалт руу буцна."""
@@ -1166,7 +1273,8 @@ def decide(draft_id: str, action: str):
     ):
         abort(400)
     try:
-        uuid.UUID(draft_id)
+        # Нэг картын бүх слайд (ижил poster_id) хамт өөрчлөгдөнө
+        ids = [str(uuid.UUID(x)) for x in [draft_id] + request.form.getlist("ids")[:50]]
     except ValueError:
         abort(404)
 
@@ -1175,8 +1283,8 @@ def decide(draft_id: str, action: str):
         # Зөвхөн одоо ч «Хүлээгдэж буй» байгаа постыг өөрчилнө
         rows = supabase_patch(
             "content_drafts",
-            {"id": f"eq.{draft_id}", "status": f"in.({','.join(PENDING)})"},
-            {"status": new_status, "updated_at": datetime.now(timezone.utc).isoformat()},
+            {"id": f"in.({','.join(ids)})", "status": f"in.({','.join(PENDING)})"},
+            status_update(new_status),
         )
         if rows:
             flash(f"«{rows[0]['title']}» пост {done_word}.", "ok")
