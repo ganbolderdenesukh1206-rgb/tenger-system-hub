@@ -457,6 +457,36 @@ PAGE = """<!doctype html>
   .slide img{display:block;width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;margin-bottom:6px;background:var(--white)}
   .slide a{font-weight:500}
   .fb-link{font-weight:600}
+  .st-alert{background:#B91C1C;color:#FFFFFF}  /* «Ажилтан хэрэгтэй»: улаан */
+  .chat-wrap{display:grid;grid-template-columns:300px 1fr;gap:16px;align-items:start}
+  .conv-list{background:var(--white);border:1px solid var(--line);border-radius:14px;overflow:auto;max-height:72vh}
+  .conv{display:block;padding:12px 16px;border-bottom:1px solid var(--line);color:#1A2B4F;text-decoration:none}
+  .conv:last-child{border-bottom:0}
+  .conv:hover{background:var(--neutral)}
+  .conv.on{background:#E4F4FD;box-shadow:inset 4px 0 0 var(--primary)}
+  .conv-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .conv-top strong{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .conv-top .tag{font-size:11px;padding:1px 8px;flex:none}
+  .conv-last{display:block;font-size:13px;color:var(--muted);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .conv-time{display:block;font-size:11px;color:#7D8DB0;margin-top:2px}
+  .thread{background:var(--white);border:1px solid var(--line);border-radius:14px;display:flex;flex-direction:column;max-height:72vh}
+  .thread-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line)}
+  .thread-head h2{font-size:16px;margin:0 0 4px}
+  .thread-head .why{font-size:13px;color:var(--muted);margin-left:8px}
+  .thread-head form{margin:0}
+  .msgs{flex:1;overflow:auto;padding:16px 20px;display:flex;flex-direction:column;gap:10px;min-height:240px}
+  .msg{max-width:75%;display:flex;flex-direction:column}
+  .msg .who{font-size:11px;color:var(--muted);margin-bottom:2px}
+  .msg .bubble{padding:9px 13px;border-radius:12px;white-space:pre-wrap;font-size:14px;line-height:1.45}
+  .msg.role-user{align-self:flex-start}
+  .msg.role-user .bubble{background:var(--neutral);border:1px solid var(--line);color:#1A2B4F}
+  .msg.role-bot,.msg.role-staff{align-self:flex-end;align-items:flex-end}
+  .msg.role-bot .bubble{background:#E4F4FD;color:#0B2E6B}
+  .msg.role-staff .bubble{background:var(--primary);color:var(--white)}
+  .reply{display:flex;gap:10px;align-items:flex-end;padding:12px 16px;border-top:1px solid var(--line)}
+  .reply textarea{flex:1;resize:vertical;font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:10px;min-height:48px}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  @media (max-width:900px){.chat-wrap{grid-template-columns:1fr}.conv-list{max-height:none}}
   .empty{background:var(--white);border:1px dashed var(--line);border-radius:14px;padding:32px;text-align:center;color:var(--muted)}
 
   @media (max-width:820px){
@@ -506,7 +536,7 @@ PAGE = """<!doctype html>
       {% for key, name in menu %}
         <a href="{{ url_for(key) }}" class="{{ 'active' if page == key }}" {% if page == key %}aria-current="page"{% endif %}>
           {{ icons[key]|safe }}<span>{{ name }}</span>
-          {% if key in ('facebook', 'chat') %}<span class="soon-dot">Удахгүй</span>{% endif %}
+          {% if key in ('facebook',) %}<span class="soon-dot">Удахгүй</span>{% endif %}
         </a>
       {% endfor %}
     </nav>
@@ -763,6 +793,73 @@ PAGE = """<!doctype html>
         <a class="act act-no" href="{{ url_for(page) }}" autofocus>Үгүй, болих</a>
       </div>
     </div>
+
+  {% elif page == 'chat' %}
+    <div class="title">
+      <h1>Чат</h1>
+      <div class="title-right">
+        {% if open_count %}<span class="tag st-alert">{{ open_count }} хүнд ажилтан хэрэгтэй</span>{% endif %}
+        <a class="btn-sm" href="{{ url_for('chat', s=current.sender_id if current else None) }}">↻ Шинэчлэх</a>
+      </div>
+    </div>
+    {% for kind, msg in messages %}
+      <div class="{{ 'err' if kind == 'error' else 'note' }}" role="status">{{ msg }}</div>
+    {% endfor %}
+    {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+    {% if convs %}
+    <div class="chat-wrap">
+      <nav class="conv-list" aria-label="Харилцаанууд">
+        {% for c in convs %}
+          <a class="conv {{ 'on' if current and c.sender_id == current.sender_id else '' }}" href="{{ url_for('chat', s=c.sender_id) }}">
+            <span class="conv-top">
+              <strong>{{ c.sender_id }}</strong>
+              {% if c.handoff %}<span class="tag st-alert">Ажилтан хэрэгтэй</span>{% endif %}
+            </span>
+            <span class="conv-last">{{ c.last_text or '—' }}</span>
+            <span class="conv-time">{{ nice_time(c.last_at) }}</span>
+          </a>
+        {% endfor %}
+      </nav>
+      <section class="thread">
+        <header class="thread-head">
+          <div>
+            <h2>{{ current.sender_id }}</h2>
+            {% if current.handoff %}
+              <span class="tag st-alert">Ажилтан хэрэгтэй</span>
+              {% if current.handoff.reason %}<span class="why">{{ current.handoff.reason }}</span>{% endif %}
+            {% endif %}
+          </div>
+          {% if current.handoff %}
+          <form method="post" action="{{ url_for('chat_resolve') }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="sender_id" value="{{ current.sender_id }}">
+            <button class="act act-ok" type="submit">✓ Шийдсэн</button>
+          </form>
+          {% endif %}
+        </header>
+        <div class="msgs" id="msgs">
+          {% for m in current.messages %}
+            <div class="msg role-{{ 'user' if m.role == 'user' else ('bot' if m.role == 'bot' else 'staff') }}">
+              <span class="who">{{ role_names.get(m.role, m.role) }} · {{ nice_time(m.created_at) }}</span>
+              <div class="bubble">{{ m.text }}</div>
+            </div>
+          {% else %}
+            <div class="empty">Мессеж алга байна.</div>
+          {% endfor %}
+        </div>
+        <form class="reply" method="post" action="{{ url_for('chat_send') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="sender_id" value="{{ current.sender_id }}">
+          <label class="sr" for="reply-text">Хариу</label>
+          <textarea id="reply-text" name="text" rows="3" maxlength="{{ max_reply }}" required placeholder="Хариугаа бичнэ үү…">{{ draft }}</textarea>
+          <button class="act act-ok" type="submit">Илгээх</button>
+        </form>
+      </section>
+    </div>
+    <script>var m = document.getElementById('msgs'); if (m) m.scrollTop = m.scrollHeight;</script>
+    {% elif not error %}
+      <div class="empty">Одоогоор чат алга байна.</div>
+    {% endif %}
 
   {% else %}
     <div class="title"><h1>{{ title }}</h1></div>
@@ -1257,20 +1354,25 @@ def import_confirm():
 DECIDED = ("approved", "rejected", "published")  # шийдвэр гарсан төлөвүүд
 
 
-def send_to_n8n(content_id: str):
-    """.env-ийн N8N_WEBHOOK_URL руу {"content_id": "..."} илгээнэ.
+def post_webhook(env_name: str, payload: dict):
+    """.env-ийн (эсвэл серверийн) env_name хаяг руу JSON илгээнэ.
     Буцаах: True = амжилттай, False = алдаа, None = хаяг тохируулаагүй."""
-    url = load_env(BASE_DIR / ".env").get("N8N_WEBHOOK_URL", "").strip()
+    url = load_env(BASE_DIR / ".env").get(env_name, "").strip()
     if not re.match(r"^https?://", url):
         return None
     try:
-        r = requests.post(url, json={"content_id": content_id}, timeout=(5, 15))
+        r = requests.post(url, json=payload, timeout=(5, 15))
     except requests.RequestException as e:
-        dashboard.logger.warning("n8n холболтын алдаа: %s", type(e).__name__)  # хаягийг бичихгүй
+        dashboard.logger.warning("%s холболтын алдаа: %s", env_name, type(e).__name__)  # хаягийг бичихгүй
         return False
     if not r.ok:
-        dashboard.logger.warning("n8n алдаа: %s", r.status_code)
+        dashboard.logger.warning("%s алдаа: %s", env_name, r.status_code)
     return r.ok
+
+
+def send_to_n8n(content_id: str):
+    """«Батлах»: N8N_WEBHOOK_URL руу {"content_id": "..."} илгээнэ."""
+    return post_webhook("N8N_WEBHOOK_URL", {"content_id": content_id})
 
 
 def status_update(new_status: str) -> dict:
@@ -1372,11 +1474,108 @@ def facebook():
     return render_panel("facebook")
 
 
+SENDER_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,100}$")
+MAX_REPLY = 2000
+ROLE_NAMES = {"user": "Хэрэглэгч", "bot": "Бот", "staff": "Ажилтан", "agent": "Ажилтан", "admin": "Ажилтан"}
+
+
+def load_chats():
+    """chat_messages-ийг sender_id-аар бүлэглэж, open handoff-той эсэхийг тэмдэглэнэ."""
+    msgs = supabase_get("chat_messages", {"select": "id,sender_id,role,text,created_at",
+                                          "order": "created_at.desc", "limit": "2000"})
+    open_rows = supabase_get("handoffs", {"select": "sender_id,reason,created_at", "status": "eq.open"})
+    open_by = {}
+    for h in open_rows:
+        open_by.setdefault(str(h.get("sender_id")), h)
+
+    convs = {}
+    for m in reversed(msgs):  # хуучнаас шинэ рүү
+        sid = str(m.get("sender_id") or "")
+        c = convs.setdefault(sid, {"sender_id": sid, "messages": [], "handoff": open_by.get(sid)})
+        c["messages"].append(m)
+    for sid, h in open_by.items():  # мессежгүй ч ажилтан хүссэн хүн
+        convs.setdefault(sid, {"sender_id": sid, "messages": [], "handoff": h})
+    for c in convs.values():
+        last = c["messages"][-1] if c["messages"] else {}
+        c["last_text"] = (last.get("text") or "")[:80]
+        c["last_at"] = last.get("created_at") or (c["handoff"] or {}).get("created_at") or ""
+    # Ажилтан хэрэгтэй харилцаанууд эхэнд, дараа нь хамгийн сүүлд бичсэн нь
+    return sorted(convs.values(), key=lambda c: (0 if c["handoff"] else 1, -_ts(c["last_at"])))
+
+
+def _ts(value: str) -> float:
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def render_chat(selected: str = "", draft: str = "", error: str = None):
+    convs = []
+    try:
+        convs = load_chats()
+    except requests.RequestException as e:
+        error = http_error_text(e, "чатуудыг ачаалах")
+    current = next((c for c in convs if c["sender_id"] == selected), convs[0] if convs else None)
+    return render_panel(
+        "chat", convs=convs, current=current, draft=draft, error=error,
+        role_names=ROLE_NAMES, nice_time=nice_time, max_reply=MAX_REPLY,
+        open_count=sum(1 for c in convs if c["handoff"]),
+        csrf=session.get("csrf", ""), messages=get_flashed_messages(with_categories=True),
+    )
+
+
 @app.route("/chat")
 def chat():
     if not logged_in():
         return redirect(url_for("login"))
-    return render_panel("chat")
+    return render_chat(request.args.get("s", ""))
+
+
+def chat_sender() -> str:
+    sid = request.form.get("sender_id", "").strip()
+    if not SENDER_RE.match(sid):
+        abort(400)
+    return sid
+
+
+@app.post("/chat/send")
+def chat_send():
+    """Ажилтны хариуг N8N_STAFF_WEBHOOK_URL руу {sender_id, text} болгож илгээнэ."""
+    if not logged_in():
+        return redirect(url_for("login"))
+    check_csrf()
+    sid = chat_sender()
+    text = request.form.get("text", "").strip()
+    if not text:
+        return render_chat(sid, error="Хариу хоосон байна. Илгээх үгээ бичнэ үү.")
+    if len(text) > MAX_REPLY:
+        return render_chat(sid, draft=text, error=f"Хариу хэт урт байна ({MAX_REPLY} тэмдэгтээс богино бичнэ үү).")
+    sent = post_webhook("N8N_STAFF_WEBHOOK_URL", {"sender_id": sid, "text": text})
+    if sent is None:
+        return render_chat(sid, draft=text, error="N8N_STAFF_WEBHOOK_URL тохируулаагүй тул илгээж чадсангүй. "
+                                                  ".env (сервер дээр Environment variables)-д нэмнэ үү.")
+    if not sent:
+        return render_chat(sid, draft=text, error="Хариуг илгээж чадсангүй. n8n ажиллаж байгаа эсэхийг шалгаад дахин оролдоорой.")
+    flash("Хариу илгээгдлээ.", "ok")
+    return redirect(url_for("chat", s=sid))
+
+
+@app.post("/chat/resolve")
+def chat_resolve():
+    """«Шийдсэн»: тухайн хүний open handoff-уудыг resolved болгоно."""
+    if not logged_in():
+        return redirect(url_for("login"))
+    check_csrf()
+    sid = chat_sender()
+    try:
+        rows = supabase_write("PATCH", "handoffs", {"sender_id": f"eq.{sid}", "status": "eq.open"},
+                              {"status": "resolved"}, select="id")
+        flash("Шийдсэн гэж тэмдэглэлээ." if rows else "Энэ харилцаа аль хэдийн шийдэгдсэн байна.",
+              "ok" if rows else "error")
+    except requests.RequestException as e:
+        flash(http_error_text(e, "төлөв өөрчлөх"), "error")
+    return redirect(url_for("chat", s=sid))
 
 
 # ---------------------------------------------------------------------------
