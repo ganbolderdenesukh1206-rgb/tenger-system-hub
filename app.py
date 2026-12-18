@@ -457,6 +457,36 @@ PAGE = """<!doctype html>
   .slide img{display:block;width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;margin-bottom:6px;background:var(--white)}
   .slide a{font-weight:500}
   .fb-link{font-weight:600}
+  .kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
+  .kpi{background:var(--white);border:1px solid var(--line);border-radius:14px;padding:16px 20px;display:flex;flex-direction:column;gap:4px}
+  .kpi-label{font-size:13px;color:var(--muted)}
+  .kpi-value{font-family:var(--heading);font-weight:700;font-size:28px;line-height:1.15;color:var(--primary)}
+  .kpi-value.up{color:#15803D}
+  .kpi-value.down{color:#B91C1C}
+  .kpi-note{font-size:12px;color:#7D8DB0}
+  .card-box{background:var(--white);border:1px solid var(--line);border-radius:14px;padding:18px 22px;margin-bottom:16px}
+  .card-box h2{font-size:16px;margin:0 0 12px}
+  .card-box .table-wrap{border:0;border-radius:0;margin:0 -22px -18px}
+  .sub-h{font-family:var(--body);font-weight:400;font-size:13px;color:var(--muted);margin-left:6px}
+  .fchart{position:relative}
+  .fchart svg{display:block;width:100%;height:auto;overflow:visible}
+  .fchart .grid{stroke:#E3EBF6;stroke-width:1}
+  .fchart .ax{font-size:11px;fill:#7D8DB0;font-variant-numeric:tabular-nums}
+  .fchart .area{fill:var(--primary);fill-opacity:.1;stroke:none}
+  .fchart .line{fill:none;stroke:var(--primary);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+  .fchart .end,.fchart .hover-dot{fill:var(--primary);stroke:var(--white);stroke-width:2}
+  .fchart .cross{stroke:#9AAACB;stroke-width:1}
+  .fchart .hit{fill:transparent;cursor:crosshair;outline:none}
+  .fchart .hit:focus-visible{stroke:var(--secondary);stroke-width:2}
+  .ftip{position:absolute;pointer-events:none;background:var(--white);border:1px solid var(--line);border-radius:8px;padding:6px 10px;box-shadow:0 4px 14px rgba(8,64,174,.12);white-space:nowrap}
+  .ftip strong{display:block;font-size:14px;color:#0B1F4A}
+  .ftip span{font-size:12px;color:var(--muted)}
+  .tview{margin-top:10px;font-size:13px}
+  .tview summary{cursor:pointer;color:var(--primary);font-weight:500}
+  .tview table{margin-top:8px;max-width:320px}
+  th.r,td.r{text-align:right;font-variant-numeric:tabular-nums}
+  td.msg-cell{min-width:220px}
+  @media (max-width:900px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
   .st-alert{background:#B91C1C;color:#FFFFFF}  /* «Ажилтан хэрэгтэй»: улаан */
   .chat-wrap{display:grid;grid-template-columns:300px 1fr;gap:16px;align-items:start}
   .conv-list{background:var(--white);border:1px solid var(--line);border-radius:14px;overflow:auto;max-height:72vh}
@@ -536,7 +566,6 @@ PAGE = """<!doctype html>
       {% for key, name in menu %}
         <a href="{{ url_for(key) }}" class="{{ 'active' if page == key }}" {% if page == key %}aria-current="page"{% endif %}>
           {{ icons[key]|safe }}<span>{{ name }}</span>
-          {% if key in ('facebook',) %}<span class="soon-dot">Удахгүй</span>{% endif %}
         </a>
       {% endfor %}
     </nav>
@@ -793,6 +822,134 @@ PAGE = """<!doctype html>
         <a class="act act-no" href="{{ url_for(page) }}" autofocus>Үгүй, болих</a>
       </div>
     </div>
+
+  {% elif page == 'facebook' %}
+    <div class="title">
+      <h1>Facebook</h1>
+      {% if fb and fb.updated %}<span class="count">Сүүлд шинэчилсэн: {{ fb.updated }}</span>{% endif %}
+    </div>
+    {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
+    {% if fb %}
+    <div class="kpis">
+      <div class="kpi">
+        <span class="kpi-label">Дагагч</span>
+        <strong class="kpi-value">{{ num(fb.followers) if fb.followers is not none else '—' }}</strong>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">7 хоногийн өсөлт</span>
+        {% if fb.growth is not none %}
+          <strong class="kpi-value {{ 'up' if fb.growth > 0 else ('down' if fb.growth < 0 else '') }}">{{ '+' if fb.growth > 0 else ('−' if fb.growth < 0 else '') }}{{ num(fb.growth|abs) }}</strong>
+          <span class="kpi-note">{{ fb.growth_from }}-аас хойш</span>
+        {% else %}
+          <strong class="kpi-value">—</strong>
+          <span class="kpi-note">Дор хаяж 2 өдрийн мэдээлэл хэрэгтэй</span>
+        {% endif %}
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Нийт reaction</span>
+        <strong class="kpi-value">{{ num(fb.reactions) }}</strong>
+        <span class="kpi-note">{{ fb.posts|length }} пост</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label">Нийт comment</span>
+        <strong class="kpi-value">{{ num(fb.comments) }}</strong>
+        <span class="kpi-note">{{ fb.posts|length }} пост</span>
+      </div>
+    </div>
+
+    <section class="card-box">
+      <h2>Дагагчийн өсөлт</h2>
+      {% if fb.chart %}
+        {% set c = fb.chart %}
+        <div class="fchart" id="fchart">
+          <svg viewBox="0 0 {{ c.w }} {{ c.h }}" role="img" aria-label="Дагагчийн тоо өдрөөр: {{ fb.series[0].label }}-аас {{ fb.series[-1].label }} хүртэл {{ num(fb.series[0].v) }}-аас {{ num(fb.series[-1].v) }}">
+            {% for t in c.yticks %}
+              <line class="grid" x1="{{ c.left }}" x2="{{ c.right }}" y1="{{ t.y }}" y2="{{ t.y }}"/>
+              <text class="ax" x="{{ c.left - 10 }}" y="{{ t.y + 4 }}" text-anchor="end">{{ t.label }}</text>
+            {% endfor %}
+            {% for q in c.xlabels %}<text class="ax" x="{{ q.x }}" y="{{ c.h - 6 }}" text-anchor="middle">{{ q.label[5:] }}</text>{% endfor %}
+            <polygon class="area" points="{{ c.area }}"/>
+            <polyline class="line" points="{{ c.line }}"/>
+            {% set last = c.pts[-1] %}
+            <circle class="end" cx="{{ last.x }}" cy="{{ last.y }}" r="4.5"/>
+            <line class="cross" id="fcross" x1="0" x2="0" y1="{{ c.yticks[-1].y }}" y2="{{ c.base }}" visibility="hidden"/>
+            <circle class="hover-dot" id="fdot" r="4.5" visibility="hidden"/>
+            <rect class="hit" x="{{ c.left }}" y="0" width="{{ c.right - c.left }}" height="{{ c.base }}" tabindex="0" aria-label="Графикийн утгыг харах"/>
+          </svg>
+          <div class="ftip" id="ftip" hidden><strong></strong><span></span></div>
+        </div>
+        <script id="fdata" type="application/json">{{ c.pts|tojson }}</script>
+        <details class="tview"><summary>Хүснэгтээр харах</summary>
+          <table><thead><tr><th>Огноо</th><th class="r">Дагагч</th></tr></thead><tbody>
+          {% for p in fb.series|reverse %}<tr><td>{{ p.label }}</td><td class="r">{{ num(p.v) }}</td></tr>{% endfor %}
+          </tbody></table>
+        </details>
+      {% else %}
+        <div class="empty">График зурахад дор хаяж 2 өдрийн мэдээлэл хэрэгтэй.{% if fb.followers is not none %} Одоогоор {{ num(fb.followers) }} дагагчтай.{% endif %}</div>
+      {% endif %}
+    </section>
+
+    <section class="card-box">
+      <h2>Постууд <span class="sub-h">reaction + comment + share-ээр эрэмбэлсэн</span></h2>
+      {% if fb.posts %}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Пост</th><th>Нийтэлсэн</th><th class="r">Reaction</th><th class="r">Comment</th><th class="r">Share</th><th class="r">Нийт</th><th></th></tr></thead>
+          <tbody>
+          {% for r in fb.posts %}
+            <tr>
+              <td class="msg-cell">{{ (r.message or '(текстгүй пост)')|truncate(90) }}</td>
+              <td class="nowrap">{{ nice_time(r.created_time) if r.created_time else '—' }}</td>
+              <td class="r">{{ num(r.reactions) }}</td>
+              <td class="r">{{ num(r.comments) }}</td>
+              <td class="r">{{ num(r.shares) }}</td>
+              <td class="r"><strong>{{ num(r.total) }}</strong></td>
+              <td class="nowrap">{% if r.link %}<a href="{{ r.link }}" target="_blank" rel="noopener noreferrer">Facebook-т харах ↗</a>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+        <div class="empty">Одоогоор постын статистик алга байна.</div>
+      {% endif %}
+    </section>
+    <script>
+    (function () {
+      var box = document.getElementById('fchart'); if (!box) return;
+      var pts = JSON.parse(document.getElementById('fdata').textContent);
+      var svg = box.querySelector('svg'), hit = box.querySelector('.hit');
+      var cross = document.getElementById('fcross'), dot = document.getElementById('fdot'), tip = document.getElementById('ftip');
+      function show(i) {
+        var p = pts[i];
+        cross.setAttribute('x1', p.x); cross.setAttribute('x2', p.x); cross.setAttribute('visibility', 'visible');
+        dot.setAttribute('cx', p.x); dot.setAttribute('cy', p.y); dot.setAttribute('visibility', 'visible');
+        tip.querySelector('strong').textContent = p.v.toLocaleString('en-US') + ' дагагч';
+        tip.querySelector('span').textContent = p.label;
+        var r = svg.getBoundingClientRect(), k = r.width / svg.viewBox.baseVal.width;
+        tip.hidden = false;
+        var left = p.x * k - tip.offsetWidth / 2;
+        tip.style.left = Math.max(0, Math.min(left, r.width - tip.offsetWidth)) + 'px';
+        tip.style.top = Math.max(0, p.y * k - tip.offsetHeight - 12) + 'px';
+      }
+      function hide() { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); tip.hidden = true; }
+      function nearest(clientX) {
+        var r = svg.getBoundingClientRect(), x = (clientX - r.left) * svg.viewBox.baseVal.width / r.width, best = 0;
+        for (var i = 1; i < pts.length; i++) if (Math.abs(pts[i].x - x) < Math.abs(pts[best].x - x)) best = i;
+        return best;
+      }
+      var cur = pts.length - 1;
+      hit.addEventListener('pointermove', function (e) { cur = nearest(e.clientX); show(cur); });
+      hit.addEventListener('pointerleave', hide);
+      hit.addEventListener('focus', function () { show(cur); });
+      hit.addEventListener('blur', hide);
+      hit.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowLeft') { cur = Math.max(0, cur - 1); show(cur); e.preventDefault(); }
+        if (e.key === 'ArrowRight') { cur = Math.min(pts.length - 1, cur + 1); show(cur); e.preventDefault(); }
+      });
+    })();
+    </script>
+    {% endif %}
 
   {% elif page == 'chat' %}
     <div class="title">
@@ -1467,11 +1624,101 @@ def bookings():
     )
 
 
+def _parse_time(value):
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def num(value) -> str:
+    """12345 -> '12,345'"""
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return "0"
+
+
+def follower_chart(points: list, width=720, height=240):
+    """Дагагчийн тоог SVG-д зурах координат болгоно (өдөрт сүүлийн нэг утга)."""
+    pad_l, pad_r, pad_t, pad_b = 56, 24, 16, 28
+    lo, hi = min(p["v"] for p in points), max(p["v"] for p in points)
+    if lo == hi:
+        lo, hi = lo - 1, hi + 1
+    raw = (hi - lo) / 4
+    mag = 10 ** max(0, len(str(int(raw))) - 1)
+    step = next(m * mag for m in (1, 2, 5, 10) if m * mag >= raw)  # 1, 2, 5, 10, 20, 50 ... гэх мэт дугуй алхам
+    lo, hi = (lo // step) * step, -(-hi // step) * step  # дугуйлсан хязгаар
+    ticks = list(range(int(lo), int(hi) + 1, int(step)))
+    pw, ph = width - pad_l - pad_r, height - pad_t - pad_b
+    n = len(points)
+    def x(i): return pad_l + (pw * i / (n - 1) if n > 1 else pw / 2)
+    def y(v): return pad_t + ph * (1 - (v - lo) / (hi - lo))
+    pts = [{"x": round(x(i), 1), "y": round(y(p["v"]), 1), "v": p["v"], "label": p["label"]} for i, p in enumerate(points)]
+    line = " ".join(f"{q['x']},{q['y']}" for q in pts)
+    base = pad_t + ph
+    area = f"{pts[0]['x']},{base} {line} {pts[-1]['x']},{base}"
+    every = max(1, n // 6)  # X тэнхлэгт хэт олон огноо бичихгүй
+    xlabels = [q for i, q in enumerate(pts) if i % every == 0 or i == n - 1]
+    if len(xlabels) > 1 and xlabels[-1]["x"] - xlabels[-2]["x"] < 60:
+        xlabels.pop(-2)
+    return {"w": width, "h": height, "pts": pts, "line": line, "area": area, "left": pad_l, "right": width - pad_r,
+            "base": base, "yticks": [{"y": round(y(t), 1), "label": num(t)} for t in ticks], "xlabels": xlabels}
+
+
+def load_fb_stats():
+    pages = supabase_get("fb_page_stats", {"select": "followers_count,captured_at", "order": "captured_at.asc", "limit": "5000"})
+    posts = supabase_get("fb_post_stats", {"select": "*", "order": "captured_at.desc", "limit": "5000"})
+
+    # Дагагч: өдөр бүрийн сүүлийн утга (Улаанбаатарын цагаар)
+    daily = {}
+    for r in pages:
+        t = _parse_time(r.get("captured_at"))
+        if t is None or r.get("followers_count") is None:
+            continue
+        daily[t.astimezone(UB_TZ).date()] = (t, int(r["followers_count"]))
+    days = sorted(daily)
+    series = [{"label": d.strftime("%Y.%m.%d"), "v": daily[d][1], "t": daily[d][0]} for d in days]
+
+    followers = series[-1]["v"] if series else None
+    growth = growth_from = None
+    if len(series) > 1:
+        since = series[-1]["t"] - timedelta(days=7)
+        older = [p for p in series if p["t"] <= since]
+        start = older[-1] if older else series[0]  # 7 хоногийн мэдээлэл дутуу бол эхний өдрөөс
+        growth, growth_from = followers - start["v"], start["label"]
+
+    # Пост: пост бүрийн хамгийн сүүлд авсан мөр
+    latest = {}
+    for r in posts:  # captured_at буурахаар эрэмбэлэгдсэн тул эхэнд таарсан нь хамгийн сүүлийнх
+        pid = str(r.get("post_id") or "")
+        if pid and pid not in latest:
+            latest[pid] = r
+    rows = []
+    for r in latest.values():
+        re_, co, sh = (int(r.get(k) or 0) for k in ("reactions", "comments", "shares"))
+        rows.append({**r, "reactions": re_, "comments": co, "shares": sh, "total": re_ + co + sh,
+                     "link": safe_link(r.get("permalink_url")) or fb_link(r.get("post_id"))})
+    rows.sort(key=lambda r: (-r["total"], -_ts(r.get("created_time") or "")))
+
+    return {
+        "followers": followers, "growth": growth, "growth_from": growth_from,
+        "reactions": sum(r["reactions"] for r in rows), "comments": sum(r["comments"] for r in rows),
+        "series": series, "chart": follower_chart(series) if len(series) > 1 else None,
+        "posts": rows, "updated": nice_time(pages[-1]["captured_at"]) if pages else "",
+    }
+
+
 @app.route("/facebook")
 def facebook():
     if not logged_in():
         return redirect(url_for("login"))
-    return render_panel("facebook")
+    stats, error = None, None
+    try:
+        stats = load_fb_stats()
+    except requests.RequestException as e:
+        error = http_error_text(e, "Facebook-ийн статистикийг ачаалах")
+    return render_panel("facebook", fb=stats, error=error, num=num, nice_time=nice_time)
 
 
 SENDER_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,100}$")
